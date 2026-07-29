@@ -1,0 +1,5 @@
+#!/bin/bash
+sed -i '' -e 's/let dead_port: u16 = 59990;/let dead_port = { let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); l.local_addr().unwrap().port() };/' tests/integration.rs
+sed -i '' -e 's/spawn_gateway_multi_backend(&\[59991, 59992, 59993\])/spawn_gateway_multi_backend(\&[{ let l=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); l.local_addr().unwrap().port() }, { let l=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); l.local_addr().unwrap().port() }, { let l=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); l.local_addr().unwrap().port() }])/' tests/integration.rs
+sed -i '' -e 's/let dead_port = 59998;/let dead_port = { let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); l.local_addr().unwrap().port() };/' tests/integration.rs
+sed -i '' -e 's/spawn_gateway_listener(59999)/spawn_gateway_listener({ let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); l.local_addr().unwrap().port() })/' tests/integration.rs
