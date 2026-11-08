@@ -10,3 +10,4 @@ pub mod fix;
 pub mod wal;
 pub mod venue;
 pub mod risk;
+pub mod shield;
