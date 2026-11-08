@@ -1,0 +1,56 @@
+# Multi-Stage Production Container for FinGate Session Shield & Gateway
+# Optimized for Ultra-Low Latency, Security Hardening, and Deterministic Conformance
+
+# Stage 1: Build stage
+FROM rust:1.80-bullseye AS builder
+
+WORKDIR /usr/src/fingate
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY tests ./tests
+
+# Build optimized production release binary
+RUN cargo build --release --bin fingate_test
+
+# Stage 2: Distroless / Minimal Runtime Stage
+FROM debian:bookworm-slim
+
+# Install minimal networking and debugging tools
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libcap2-bin \
+    curl \
+    iproute2 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create unprivileged system user for gateway execution
+RUN groupadd -g 10001 fingate && \
+    useradd -u 10001 -g fingate -m -s /bin/bash fingate
+
+# Create runtime directories
+RUN mkdir -p /var/log/fingate /var/run/fingate /var/lib/fingate/wal && \
+    chown -R fingate:fingate /var/log/fingate /var/run/fingate /var/lib/fingate
+
+# Copy compiled binaries from builder stage
+COPY --from=builder /usr/src/fingate/target/release/fingate_test /usr/local/bin/fingate
+
+# Grant packet sniffing and real-time scheduling capabilities to non-root binary
+RUN setcap 'cap_net_raw,cap_net_bind_service,cap_sys_nice=+ep' /usr/local/bin/fingate
+
+USER fingate
+WORKDIR /home/fingate
+
+# Gateway Ports:
+# 9898: FIX Client Ingress / Multiplexer
+# 9899: Lock-free Prometheus Telemetry
+# 8080: Admin & Health Control Plane
+EXPOSE 9898 9899 8080
+
+ENV RUST_LOG=info \
+    FINGATE_CONFIG=/etc/fingate/fingate.toml
+
+HEALTHCHECK --interval=5s --timeout=2s --start-period=3s --retries=3 \
+    CMD curl -f http://127.0.0.1:8080/healthz || exit 1
+
+ENTRYPOINT ["/usr/local/bin/fingate"]
+CMD ["--config", "/etc/fingate/fingate.toml"]

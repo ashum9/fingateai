@@ -1,0 +1,14 @@
+apiVersion: v2
+name: fingate-gateway
+description: Production Helm chart for FinGate Session Shield & Multi-Venue FIX Gateway
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+keywords:
+  - hft
+  - fix-protocol
+  - trading-gateway
+  - risk-management
+maintainers:
+  - name: FinGate Core Team
+    email: engineering@fingate.io

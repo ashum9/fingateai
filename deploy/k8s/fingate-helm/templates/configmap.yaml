@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-config
+  labels:
+    app.kubernetes.io/name: fingate-gateway
+    app.kubernetes.io/instance: {{ .Release.Name }}
+data:
+  fingate.toml: |
+    [global]
+    wal_path = "{{ .Values.config.walPath }}"
+    admin_token = "{{ .Values.config.adminToken }}"
+    admin_listen = "0.0.0.0:{{ .Values.service.adminPort }}"
+    telemetry_listen = "0.0.0.0:{{ .Values.service.telemetryPort }}"
+
+    [reconciliation]
+    max_drift_shares = {{ .Values.config.maxDriftShares }}
+    max_drift_duration_ms = {{ .Values.config.maxDriftDurationMs }}
+    halt_on_phantom_fill = {{ .Values.config.haltOnPhantomFill }}
+
+    [risk]
+    max_single_order_notional = 1000000.0
+    daily_gross_ceiling = 10000000.0
+    max_rate_ops = 50
+    burst_tolerance_ops = 100

@@ -1,0 +1,48 @@
+[Unit]
+Description=FinGate Session Shield & Multi-Venue FIX Gateway
+Documentation=https://github.com/ashum9/FinGate
+After=network.target network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+DefaultDependencies=no
+
+[Service]
+Type=simple
+User=fingate
+Group=fingate
+
+# Core execution command
+ExecStart=/usr/local/bin/fingate --config /etc/fingate/fingate.toml
+Restart=always
+RestartSec=1s
+
+# Real-Time & Low-Latency Scheduling
+# Pin gateway to dedicated high-frequency isolated CPU cores (e.g., cores 2-7)
+CPUAffinity=2-7
+CPUSchedulingPolicy=rr
+CPUSchedulingPriority=99
+
+# Zero page-fault memory pinning & file descriptor limits
+LimitMEMLOCK=infinity
+LimitNOFILE=1048576
+LimitNPROC=512000
+TasksMax=infinity
+
+# Security Sandbox & Linux Capabilities
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_NICE
+AmbientCapabilities=CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_NICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/usr/local/bin/fingate /etc/fingate
+ReadWritePaths=/var/log/fingate /var/run/fingate /var/lib/fingate/wal
+
+# Environment
+Environment=RUST_LOG=info
+Environment=FINGATE_WAL_PATH=/var/lib/fingate/wal
+
+# Graceful termination (allows clean Logout 35=5 and Cancel-on-Disconnect trigger)
+KillSignal=SIGTERM
+TimeoutStopSec=5s
+
+[Install]
+WantedBy=multi-user.target
