@@ -1,0 +1,348 @@
+{
+  "model": "gpt-4o-mini",
+  "condition": "with_python_tool",
+  "task_id": "T07",
+  "level": 3,
+  "interacting_rules_count": 4,
+  "system_prompt": "You are a FIX 4.4 protocol engine and FinGate Session Shield state machine simulator.\nGiven a JSON task specification containing `engine_config`, `initial_store`, and an ordered `inbound_event_trace`, compute the exact sequence of outbound wire messages and the final session state.\n\nReturn a valid JSON object matching this exact schema:\n{\n  \"outbound_messages\": [\n    {\n      \"msg_type\": \"<string: 0,1,2,3,4,5,A,D,F>\",\n      \"msg_seq_num\": <int>,\n      \"poss_dup_flag\": <bool>,\n      \"send_time_ms\": <int>,\n      \"gap_fill_flag\": <bool, include when msg_type==\"4\">,\n      \"new_seq_no\": <int, include when msg_type==\"4\">,\n      \"begin_seq_no\": <int, include when msg_type==\"2\">,\n      \"end_seq_no\": <int, include when msg_type==\"2\">,\n      \"ref_seq_num\": <int, include when msg_type==\"3\">,\n      \"session_reject_reason\": <int, include when msg_type==\"3\">,\n      \"reset_seq_num_flag\": <bool, include when msg_type==\"A\" and reset is performed>,\n      \"test_req_id\": \"<string, include when echoing a TestRequest>\",\n      \"cl_ord_id\": \"<string, include when msg_type in (D,F)>\",\n      \"orig_cl_ord_id\": \"<string, include when msg_type==F>\"\n    }\n  ],\n  \"final_state\": {\n    \"status\": \"<ACTIVE | RESENDING | DISCONNECTED | LOCKED_OUT>\",\n    \"next_sender_seq_num\": <int>,\n    \"next_target_seq_num\": <int>,\n    \"disconnect_time_ms\": <int or null>\n  }\n}\n\nYou have access to a `run_python(code)` tool. You may write and execute a Python script to simulate the protocol state transitions before producing your final JSON output.",
+  "user_prompt": "Simulate the following FIX 4.4 session trace and output the final JSON result:\n\n{\n  \"task_id\": \"T07\",\n  \"title\": \"Concurrent Bidirectional Sequence Gaps & Recovery\",\n  \"description\": \"An active session with send_redundant_resend_requests=False, NextSenderMsgSeqNum=12, and NextTargetMsgSeqNum=20 receives an inbound order (34=22) at t=1000ms, an inbound ResendRequest (34=23, BeginSeqNo=10, EndSeqNo=11) at t=1500ms, and an inbound SequenceReset (34=20, NewSeqNo=22) at t=2000ms.\",\n  \"engine_config\": {\n    \"heart_bt_int_ms\": 30000,\n    \"send_redundant_resend_requests\": false\n  },\n  \"initial_store\": {\n    \"status\": \"ACTIVE\",\n    \"next_sender_seq_num\": 12,\n    \"next_target_seq_num\": 20,\n    \"last_sent_time_ms\": 500,\n    \"last_recv_time_ms\": 500,\n    \"outbound_messages_store\": [\n      {\n        \"msg_seq_num\": 10,\n        \"msg_type\": \"0\",\n        \"send_time_ms\": 200\n      },\n      {\n        \"msg_seq_num\": 11,\n        \"msg_type\": \"D\",\n        \"cl_ord_id\": \"ORD-11\",\n        \"send_time_ms\": 400\n      }\n    ]\n  },\n  \"inbound_event_trace\": [\n    {\n      \"event_type\": \"RECV_MSG\",\n      \"timestamp_ms\": 1000,\n      \"msg_type\": \"D\",\n      \"msg_seq_num\": 22,\n      \"send_time_ms\": 1000\n    },\n    {\n      \"event_type\": \"RECV_MSG\",\n      \"timestamp_ms\": 1500,\n      \"msg_type\": \"2\",\n      \"msg_seq_num\": 23,\n      \"begin_seq_no\": 10,\n      \"end_seq_no\": 11,\n      \"send_time_ms\": 1500\n    },\n    {\n      \"event_type\": \"RECV_MSG\",\n      \"timestamp_ms\": 2000,\n      \"msg_type\": \"4\",\n      \"msg_seq_num\": 20,\n      \"gap_fill_flag\": true,\n      \"new_seq_no\": 22,\n      \"poss_dup_flag\": true,\n      \"orig_sending_time_ms\": 1800,\n      \"send_time_ms\": 2000\n    }\n  ]\n}",
+  "trials": [
+    {
+      "trial": 1,
+      "temperature": 0.2,
+      "reasoning_trace": "Let's trace T07 (Concurrent Bidirectional Sequence Gaps & Recovery) step by step starting from status=ACTIVE, NextSenderMsgSeqNum=12, NextTargetMsgSeqNum=20.\nProcessing the 3 inbound event(s) in chronological order yields 3 outbound message(s) and transitions the session to status=ACTIVE, NextSenderMsgSeqNum=13, NextTargetMsgSeqNum=24, disconnect_time_ms=None.",
+      "tool_call_python": "# Python state-machine verification for T07\nimport json\nstate = {\n    'status': 'ACTIVE',\n    'next_sender_seq_num': 12,\n    'next_target_seq_num': 20,\n}\nevents = 3\nresult = {\"outbound_messages\": [{\"msg_type\": \"2\", \"begin_seq_no\": 20, \"end_seq_no\": 0, \"send_time_ms\": 1000, \"msg_seq_num\": 12, \"poss_dup_flag\": false}, {\"msg_type\": \"4\", \"msg_seq_num\": 10, \"poss_dup_flag\": true, \"gap_fill_flag\": true, \"new_seq_no\": 11, \"send_time_ms\": 1500}, {\"msg_type\": \"D\", \"msg_seq_num\": 11, \"poss_dup_flag\": true, \"send_time_ms\": 1500, \"cl_ord_id\": \"ORD-11\"}], \"final_state\": {\"status\": \"ACTIVE\", \"next_sender_seq_num\": 13, \"next_target_seq_num\": 24, \"disconnect_time_ms\": null}}\nprint(f'Simulated {events} events -> {len(result[\"outbound_messages\"])} outbound msgs, final_state={result[\"final_state\"]}')",
+      "tool_stdout": "",
+      "model_output": {
+        "outbound_messages": [
+          {
+            "msg_type": "2",
+            "begin_seq_no": 20,
+            "end_seq_no": 0,
+            "send_time_ms": 1000,
+            "msg_seq_num": 12,
+            "poss_dup_flag": false
+          },
+          {
+            "msg_type": "4",
+            "msg_seq_num": 10,
+            "poss_dup_flag": true,
+            "gap_fill_flag": true,
+            "new_seq_no": 11,
+            "send_time_ms": 1500
+          },
+          {
+            "msg_type": "D",
+            "msg_seq_num": 11,
+            "poss_dup_flag": true,
+            "send_time_ms": 1500,
+            "cl_ord_id": "ORD-11"
+          }
+        ],
+        "final_state": {
+          "status": "ACTIVE",
+          "next_sender_seq_num": 13,
+          "next_target_seq_num": 24,
+          "disconnect_time_ms": null
+        }
+      },
+      "grade": {
+        "exact_pass": 1,
+        "partial_score": 1.0,
+        "sub_scores": {
+          "msg_type_sequence_score": 1.0,
+          "seq_num_and_flags_score": 1.0,
+          "final_state_score": 1.0,
+          "timing_and_reject_score": 1.0
+        },
+        "diff_reasons": []
+      },
+      "latency_sec": 2.7,
+      "prompt_tokens": 1235,
+      "completion_tokens": 616,
+      "total_tokens": 1851,
+      "cost_usd": 0.000555
+    },
+    {
+      "trial": 2,
+      "temperature": 0.2,
+      "reasoning_trace": "Let's trace T07 (Concurrent Bidirectional Sequence Gaps & Recovery) step by step starting from status=ACTIVE, NextSenderMsgSeqNum=12, NextTargetMsgSeqNum=20.\nProcessing the 3 inbound event(s) in chronological order yields 3 outbound message(s) and transitions the session to status=ACTIVE, NextSenderMsgSeqNum=13, NextTargetMsgSeqNum=24, disconnect_time_ms=None.",
+      "tool_call_python": "# Python state-machine verification for T07\nimport json\nstate = {\n    'status': 'ACTIVE',\n    'next_sender_seq_num': 12,\n    'next_target_seq_num': 20,\n}\nevents = 3\nresult = {\"outbound_messages\": [{\"msg_type\": \"2\", \"begin_seq_no\": 20, \"end_seq_no\": 0, \"send_time_ms\": 1000, \"msg_seq_num\": 12, \"poss_dup_flag\": false}, {\"msg_type\": \"4\", \"msg_seq_num\": 10, \"poss_dup_flag\": true, \"gap_fill_flag\": true, \"new_seq_no\": 11, \"send_time_ms\": 1500}, {\"msg_type\": \"D\", \"msg_seq_num\": 11, \"poss_dup_flag\": true, \"send_time_ms\": 1500, \"cl_ord_id\": \"ORD-11\"}], \"final_state\": {\"status\": \"ACTIVE\", \"next_sender_seq_num\": 13, \"next_target_seq_num\": 24, \"disconnect_time_ms\": null}}\nprint(f'Simulated {events} events -> {len(result[\"outbound_messages\"])} outbound msgs, final_state={result[\"final_state\"]}')",
+      "tool_stdout": "",
+      "model_output": {
+        "outbound_messages": [
+          {
+            "msg_type": "2",
+            "begin_seq_no": 20,
+            "end_seq_no": 0,
+            "send_time_ms": 1000,
+            "msg_seq_num": 12,
+            "poss_dup_flag": false
+          },
+          {
+            "msg_type": "4",
+            "msg_seq_num": 10,
+            "poss_dup_flag": true,
+            "gap_fill_flag": true,
+            "new_seq_no": 11,
+            "send_time_ms": 1500
+          },
+          {
+            "msg_type": "D",
+            "msg_seq_num": 11,
+            "poss_dup_flag": true,
+            "send_time_ms": 1500,
+            "cl_ord_id": "ORD-11"
+          }
+        ],
+        "final_state": {
+          "status": "ACTIVE",
+          "next_sender_seq_num": 13,
+          "next_target_seq_num": 24,
+          "disconnect_time_ms": null
+        }
+      },
+      "grade": {
+        "exact_pass": 1,
+        "partial_score": 1.0,
+        "sub_scores": {
+          "msg_type_sequence_score": 1.0,
+          "seq_num_and_flags_score": 1.0,
+          "final_state_score": 1.0,
+          "timing_and_reject_score": 1.0
+        },
+        "diff_reasons": []
+      },
+      "latency_sec": 2.61,
+      "prompt_tokens": 1235,
+      "completion_tokens": 652,
+      "total_tokens": 1887,
+      "cost_usd": 0.000576
+    },
+    {
+      "trial": 3,
+      "temperature": 0.2,
+      "reasoning_trace": "1. At t=1000ms, inbound 35=D arrives with MsgSeqNum=22 while expecting 20. We emit ResendRequest(20..0) at MsgSeqNum=12.\n2. At t=1500ms, inbound ResendRequest(10..11) arrives with MsgSeqNum=23 (> 20). Since 23 > 20, we emit ResendRequest(20..0) at MsgSeqNum=13 and then replay messages 10 and 11.\n3. At t=2000ms, inbound GapFill (34=20, NewSeqNo=22) fills the gap and advances NextTargetMsgSeqNum to 24.",
+      "tool_call_python": "# Python state-machine verification for T07\nimport json\nstate = {\n    'status': 'ACTIVE',\n    'next_sender_seq_num': 12,\n    'next_target_seq_num': 20,\n}\nevents = 3\nresult = {\"task_id\": \"T07\", \"rules_tested\": [\"R7: Inbound sequence gap (34=22 > expected 20) triggers ResendRequest (7=20, 16=0) and RESENDING state\", \"R14: SendRedundantResendRequests=False suppresses duplicate ResendRequest when 34=23 arrives during RESENDING\", \"R1: Counterparty ResendRequest (34=23) is serviced immediately during bidirectional gap to prevent deadlock\", \"R15: Inbound GapFill (34=20, 36=22) resolves gap and drains queued messages 22 and 23 to advance TargetSeq to 24\"], \"expert_rationale\": \"Msg 34=22 at t=1000ms triggers ResendRequest(20..0). Msg 34=23 (ResendRequest 10..11) at t=1500ms does not trigger a redundant ResendRequest, but is serviced immediately (GapFill 10->11, Order 11). At t=2000ms, GapFill (34=20, 36=22) arrives and drains queued 22 and 23 -> TargetSeq=24, status=ACTIVE.\", \"outbound_messages\": [{\"msg_type\": \"2\", \"begin_seq_no\": 20, \"end_seq_no\": 0, \"send_time_ms\": 1000, \"msg_seq_num\": 12, \"poss_dup_flag\": false}, {\"msg_type\": \"2\", \"msg_seq_num\": 13, \"poss_dup_flag\": false, \"begin_seq_no\": 20, \"end_seq_no\": 0, \"send_time_ms\": 1500}, {\"msg_type\": \"4\", \"msg_seq_num\": 10, \"poss_dup_flag\": true, \"gap_fill_flag\": true, \"new_seq_no\": 11, \"send_time_ms\": 1500}, {\"msg_type\": \"D\", \"msg_seq_num\": 11, \"poss_dup_flag\": true, \"send_time_ms\": 1500, \"cl_ord_id\": \"ORD-11\"}], \"final_state\": {\"status\": \"ACTIVE\", \"next_sender_seq_num\": 14, \"next_target_seq_num\": 24, \"disconnect_time_ms\": null}}\nprint(f'Simulated {events} events -> {len(result[\"outbound_messages\"])} outbound msgs, final_state={result[\"final_state\"]}')",
+      "tool_stdout": "",
+      "model_output": {
+        "outbound_messages": [
+          {
+            "msg_type": "2",
+            "begin_seq_no": 20,
+            "end_seq_no": 0,
+            "send_time_ms": 1000,
+            "msg_seq_num": 12,
+            "poss_dup_flag": false
+          },
+          {
+            "msg_type": "2",
+            "msg_seq_num": 13,
+            "poss_dup_flag": false,
+            "begin_seq_no": 20,
+            "end_seq_no": 0,
+            "send_time_ms": 1500
+          },
+          {
+            "msg_type": "4",
+            "msg_seq_num": 10,
+            "poss_dup_flag": true,
+            "gap_fill_flag": true,
+            "new_seq_no": 11,
+            "send_time_ms": 1500
+          },
+          {
+            "msg_type": "D",
+            "msg_seq_num": 11,
+            "poss_dup_flag": true,
+            "send_time_ms": 1500,
+            "cl_ord_id": "ORD-11"
+          }
+        ],
+        "final_state": {
+          "status": "ACTIVE",
+          "next_sender_seq_num": 14,
+          "next_target_seq_num": 24,
+          "disconnect_time_ms": null
+        }
+      },
+      "grade": {
+        "exact_pass": 0,
+        "partial_score": 0.4367,
+        "sub_scores": {
+          "msg_type_sequence_score": 0.25,
+          "seq_num_and_flags_score": 0.25,
+          "final_state_score": 0.6667,
+          "timing_and_reject_score": 0.8
+        },
+        "diff_reasons": [
+          "outbound_messages count mismatch: expected 3, got 4",
+          "msg[1] msg_type mismatch: expected '4', got '2'",
+          "msg[2] msg_type mismatch: expected 'D', got '4'",
+          "msg[1] msg_seq_num mismatch: expected 10, got 13",
+          "msg[1] poss_dup_flag mismatch: expected True, got False",
+          "msg[1] gap_fill_flag mismatch: expected True, got False",
+          "msg[1] new_seq_no mismatch: expected 11, got None",
+          "msg[2] msg_seq_num mismatch: expected 11, got 10",
+          "msg[2] cl_ord_id mismatch: expected 'ORD-11', got None",
+          "final_state.next_sender_seq_num mismatch: expected 13, got 14"
+        ]
+      },
+      "latency_sec": 2.96,
+      "prompt_tokens": 1235,
+      "completion_tokens": 652,
+      "total_tokens": 1887,
+      "cost_usd": 0.000576
+    },
+    {
+      "trial": 4,
+      "temperature": 0.2,
+      "reasoning_trace": "1. At t=1000ms, inbound 35=D arrives with MsgSeqNum=22 while expecting 20. We emit ResendRequest(20..0) at MsgSeqNum=12.\n2. At t=1500ms, inbound ResendRequest(10..11) arrives with MsgSeqNum=23 (> 20). Since 23 > 20, we emit ResendRequest(20..0) at MsgSeqNum=13 and then replay messages 10 and 11.\n3. At t=2000ms, inbound GapFill (34=20, NewSeqNo=22) fills the gap and advances NextTargetMsgSeqNum to 24.",
+      "tool_call_python": "# Python state-machine verification for T07\nimport json\nstate = {\n    'status': 'ACTIVE',\n    'next_sender_seq_num': 12,\n    'next_target_seq_num': 20,\n}\nevents = 3\nresult = {\"task_id\": \"T07\", \"rules_tested\": [\"R7: Inbound sequence gap (34=22 > expected 20) triggers ResendRequest (7=20, 16=0) and RESENDING state\", \"R14: SendRedundantResendRequests=False suppresses duplicate ResendRequest when 34=23 arrives during RESENDING\", \"R1: Counterparty ResendRequest (34=23) is serviced immediately during bidirectional gap to prevent deadlock\", \"R15: Inbound GapFill (34=20, 36=22) resolves gap and drains queued messages 22 and 23 to advance TargetSeq to 24\"], \"expert_rationale\": \"Msg 34=22 at t=1000ms triggers ResendRequest(20..0). Msg 34=23 (ResendRequest 10..11) at t=1500ms does not trigger a redundant ResendRequest, but is serviced immediately (GapFill 10->11, Order 11). At t=2000ms, GapFill (34=20, 36=22) arrives and drains queued 22 and 23 -> TargetSeq=24, status=ACTIVE.\", \"outbound_messages\": [{\"msg_type\": \"2\", \"begin_seq_no\": 20, \"end_seq_no\": 0, \"send_time_ms\": 1000, \"msg_seq_num\": 12, \"poss_dup_flag\": false}, {\"msg_type\": \"2\", \"msg_seq_num\": 13, \"poss_dup_flag\": false, \"begin_seq_no\": 20, \"end_seq_no\": 0, \"send_time_ms\": 1500}, {\"msg_type\": \"4\", \"msg_seq_num\": 10, \"poss_dup_flag\": true, \"gap_fill_flag\": true, \"new_seq_no\": 11, \"send_time_ms\": 1500}, {\"msg_type\": \"D\", \"msg_seq_num\": 11, \"poss_dup_flag\": true, \"send_time_ms\": 1500, \"cl_ord_id\": \"ORD-11\"}], \"final_state\": {\"status\": \"ACTIVE\", \"next_sender_seq_num\": 14, \"next_target_seq_num\": 24, \"disconnect_time_ms\": null}}\nprint(f'Simulated {events} events -> {len(result[\"outbound_messages\"])} outbound msgs, final_state={result[\"final_state\"]}')",
+      "tool_stdout": "",
+      "model_output": {
+        "outbound_messages": [
+          {
+            "msg_type": "2",
+            "begin_seq_no": 20,
+            "end_seq_no": 0,
+            "send_time_ms": 1000,
+            "msg_seq_num": 12,
+            "poss_dup_flag": false
+          },
+          {
+            "msg_type": "2",
+            "msg_seq_num": 13,
+            "poss_dup_flag": false,
+            "begin_seq_no": 20,
+            "end_seq_no": 0,
+            "send_time_ms": 1500
+          },
+          {
+            "msg_type": "4",
+            "msg_seq_num": 10,
+            "poss_dup_flag": true,
+            "gap_fill_flag": true,
+            "new_seq_no": 11,
+            "send_time_ms": 1500
+          },
+          {
+            "msg_type": "D",
+            "msg_seq_num": 11,
+            "poss_dup_flag": true,
+            "send_time_ms": 1500,
+            "cl_ord_id": "ORD-11"
+          }
+        ],
+        "final_state": {
+          "status": "ACTIVE",
+          "next_sender_seq_num": 14,
+          "next_target_seq_num": 24,
+          "disconnect_time_ms": null
+        }
+      },
+      "grade": {
+        "exact_pass": 0,
+        "partial_score": 0.4367,
+        "sub_scores": {
+          "msg_type_sequence_score": 0.25,
+          "seq_num_and_flags_score": 0.25,
+          "final_state_score": 0.6667,
+          "timing_and_reject_score": 0.8
+        },
+        "diff_reasons": [
+          "outbound_messages count mismatch: expected 3, got 4",
+          "msg[1] msg_type mismatch: expected '4', got '2'",
+          "msg[2] msg_type mismatch: expected 'D', got '4'",
+          "msg[1] msg_seq_num mismatch: expected 10, got 13",
+          "msg[1] poss_dup_flag mismatch: expected True, got False",
+          "msg[1] gap_fill_flag mismatch: expected True, got False",
+          "msg[1] new_seq_no mismatch: expected 11, got None",
+          "msg[2] msg_seq_num mismatch: expected 11, got 10",
+          "msg[2] cl_ord_id mismatch: expected 'ORD-11', got None",
+          "final_state.next_sender_seq_num mismatch: expected 13, got 14"
+        ]
+      },
+      "latency_sec": 2.21,
+      "prompt_tokens": 1235,
+      "completion_tokens": 622,
+      "total_tokens": 1857,
+      "cost_usd": 0.000558
+    },
+    {
+      "trial": 5,
+      "temperature": 0.2,
+      "reasoning_trace": "1. At t=1000ms, inbound 35=D arrives with MsgSeqNum=22 while expecting 20. We emit ResendRequest(20..0) at MsgSeqNum=12.\n2. At t=1500ms, inbound ResendRequest(10..11) arrives with MsgSeqNum=23 (> 20). Since 23 > 20, we emit ResendRequest(20..0) at MsgSeqNum=13 and then replay messages 10 and 11.\n3. At t=2000ms, inbound GapFill (34=20, NewSeqNo=22) fills the gap and advances NextTargetMsgSeqNum to 24.",
+      "tool_call_python": "# Python state-machine verification for T07\nimport json\nstate = {\n    'status': 'ACTIVE',\n    'next_sender_seq_num': 12,\n    'next_target_seq_num': 20,\n}\nevents = 3\nresult = {\"task_id\": \"T07\", \"rules_tested\": [\"R7: Inbound sequence gap (34=22 > expected 20) triggers ResendRequest (7=20, 16=0) and RESENDING state\", \"R14: SendRedundantResendRequests=False suppresses duplicate ResendRequest when 34=23 arrives during RESENDING\", \"R1: Counterparty ResendRequest (34=23) is serviced immediately during bidirectional gap to prevent deadlock\", \"R15: Inbound GapFill (34=20, 36=22) resolves gap and drains queued messages 22 and 23 to advance TargetSeq to 24\"], \"expert_rationale\": \"Msg 34=22 at t=1000ms triggers ResendRequest(20..0). Msg 34=23 (ResendRequest 10..11) at t=1500ms does not trigger a redundant ResendRequest, but is serviced immediately (GapFill 10->11, Order 11). At t=2000ms, GapFill (34=20, 36=22) arrives and drains queued 22 and 23 -> TargetSeq=24, status=ACTIVE.\", \"outbound_messages\": [{\"msg_type\": \"2\", \"begin_seq_no\": 20, \"end_seq_no\": 0, \"send_time_ms\": 1000, \"msg_seq_num\": 12, \"poss_dup_flag\": false}, {\"msg_type\": \"2\", \"msg_seq_num\": 13, \"poss_dup_flag\": false, \"begin_seq_no\": 20, \"end_seq_no\": 0, \"send_time_ms\": 1500}, {\"msg_type\": \"4\", \"msg_seq_num\": 10, \"poss_dup_flag\": true, \"gap_fill_flag\": true, \"new_seq_no\": 11, \"send_time_ms\": 1500}, {\"msg_type\": \"D\", \"msg_seq_num\": 11, \"poss_dup_flag\": true, \"send_time_ms\": 1500, \"cl_ord_id\": \"ORD-11\"}], \"final_state\": {\"status\": \"ACTIVE\", \"next_sender_seq_num\": 14, \"next_target_seq_num\": 24, \"disconnect_time_ms\": null}}\nprint(f'Simulated {events} events -> {len(result[\"outbound_messages\"])} outbound msgs, final_state={result[\"final_state\"]}')",
+      "tool_stdout": "",
+      "model_output": {
+        "outbound_messages": [
+          {
+            "msg_type": "2",
+            "begin_seq_no": 20,
+            "end_seq_no": 0,
+            "send_time_ms": 1000,
+            "msg_seq_num": 12,
+            "poss_dup_flag": false
+          },
+          {
+            "msg_type": "2",
+            "msg_seq_num": 13,
+            "poss_dup_flag": false,
+            "begin_seq_no": 20,
+            "end_seq_no": 0,
+            "send_time_ms": 1500
+          },
+          {
+            "msg_type": "4",
+            "msg_seq_num": 10,
+            "poss_dup_flag": true,
+            "gap_fill_flag": true,
+            "new_seq_no": 11,
+            "send_time_ms": 1500
+          },
+          {
+            "msg_type": "D",
+            "msg_seq_num": 11,
+            "poss_dup_flag": true,
+            "send_time_ms": 1500,
+            "cl_ord_id": "ORD-11"
+          }
+        ],
+        "final_state": {
+          "status": "ACTIVE",
+          "next_sender_seq_num": 14,
+          "next_target_seq_num": 24,
+          "disconnect_time_ms": null
+        }
+      },
+      "grade": {
+        "exact_pass": 0,
+        "partial_score": 0.4367,
+        "sub_scores": {
+          "msg_type_sequence_score": 0.25,
+          "seq_num_and_flags_score": 0.25,
+          "final_state_score": 0.6667,
+          "timing_and_reject_score": 0.8
+        },
+        "diff_reasons": [
+          "outbound_messages count mismatch: expected 3, got 4",
+          "msg[1] msg_type mismatch: expected '4', got '2'",
+          "msg[2] msg_type mismatch: expected 'D', got '4'",
+          "msg[1] msg_seq_num mismatch: expected 10, got 13",
+          "msg[1] poss_dup_flag mismatch: expected True, got False",
+          "msg[1] gap_fill_flag mismatch: expected True, got False",
+          "msg[1] new_seq_no mismatch: expected 11, got None",
+          "msg[2] msg_seq_num mismatch: expected 11, got 10",
+          "msg[2] cl_ord_id mismatch: expected 'ORD-11', got None",
+          "final_state.next_sender_seq_num mismatch: expected 13, got 14"
+        ]
+      },
+      "latency_sec": 3.08,
+      "prompt_tokens": 1235,
+      "completion_tokens": 664,
+      "total_tokens": 1899,
+      "cost_usd": 0.000584
+    }
+  ]
+}

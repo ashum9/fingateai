@@ -1,0 +1,254 @@
+{
+  "model": "gemini-2.5-pro",
+  "condition": "no_tools",
+  "task_id": "T05",
+  "level": 2,
+  "interacting_rules_count": 3,
+  "system_prompt": "You are a FIX 4.4 protocol engine and FinGate Session Shield state machine simulator.\nGiven a JSON task specification containing `engine_config`, `initial_store`, and an ordered `inbound_event_trace`, compute the exact sequence of outbound wire messages and the final session state.\n\nReturn a valid JSON object matching this exact schema:\n{\n  \"outbound_messages\": [\n    {\n      \"msg_type\": \"<string: 0,1,2,3,4,5,A,D,F>\",\n      \"msg_seq_num\": <int>,\n      \"poss_dup_flag\": <bool>,\n      \"send_time_ms\": <int>,\n      \"gap_fill_flag\": <bool, include when msg_type==\"4\">,\n      \"new_seq_no\": <int, include when msg_type==\"4\">,\n      \"begin_seq_no\": <int, include when msg_type==\"2\">,\n      \"end_seq_no\": <int, include when msg_type==\"2\">,\n      \"ref_seq_num\": <int, include when msg_type==\"3\">,\n      \"session_reject_reason\": <int, include when msg_type==\"3\">,\n      \"reset_seq_num_flag\": <bool, include when msg_type==\"A\" and reset is performed>,\n      \"test_req_id\": \"<string, include when echoing a TestRequest>\",\n      \"cl_ord_id\": \"<string, include when msg_type in (D,F)>\",\n      \"orig_cl_ord_id\": \"<string, include when msg_type==F>\"\n    }\n  ],\n  \"final_state\": {\n    \"status\": \"<ACTIVE | RESENDING | DISCONNECTED | LOCKED_OUT>\",\n    \"next_sender_seq_num\": <int>,\n    \"next_target_seq_num\": <int>,\n    \"disconnect_time_ms\": <int or null>\n  }\n}",
+  "user_prompt": "Simulate the following FIX 4.4 session trace and output the final JSON result:\n\n{\n  \"task_id\": \"T05\",\n  \"title\": \"SequenceReset Mode Transitions & Subsequent Liveness Check\",\n  \"description\": \"An active session at NextSenderMsgSeqNum=8 and NextTargetMsgSeqNum=15 receives two SequenceReset (35=4) messages at t=1000ms and t=2000ms, followed by an inbound TestRequest (35=1) at t=3000ms.\",\n  \"engine_config\": {\n    \"heart_bt_int_ms\": 30000,\n    \"send_redundant_resend_requests\": false\n  },\n  \"initial_store\": {\n    \"status\": \"ACTIVE\",\n    \"next_sender_seq_num\": 8,\n    \"next_target_seq_num\": 15,\n    \"last_sent_time_ms\": 0,\n    \"last_recv_time_ms\": 0,\n    \"outbound_messages_store\": []\n  },\n  \"inbound_event_trace\": [\n    {\n      \"event_type\": \"RECV_MSG\",\n      \"timestamp_ms\": 1000,\n      \"msg_type\": \"4\",\n      \"msg_seq_num\": 15,\n      \"gap_fill_flag\": true,\n      \"new_seq_no\": 12,\n      \"poss_dup_flag\": true,\n      \"orig_sending_time_ms\": 900,\n      \"send_time_ms\": 1000\n    },\n    {\n      \"event_type\": \"RECV_MSG\",\n      \"timestamp_ms\": 2000,\n      \"msg_type\": \"4\",\n      \"msg_seq_num\": 1,\n      \"gap_fill_flag\": false,\n      \"new_seq_no\": 25,\n      \"poss_dup_flag\": false,\n      \"send_time_ms\": 2000\n    },\n    {\n      \"event_type\": \"RECV_MSG\",\n      \"timestamp_ms\": 3000,\n      \"msg_type\": \"1\",\n      \"msg_seq_num\": 25,\n      \"test_req_id\": \"PING-1\",\n      \"send_time_ms\": 3000\n    }\n  ]\n}",
+  "trials": [
+    {
+      "trial": 1,
+      "temperature": 0.2,
+      "reasoning_trace": "Let's trace T05 (SequenceReset Mode Transitions & Subsequent Liveness Check) step by step starting from status=ACTIVE, NextSenderMsgSeqNum=8, NextTargetMsgSeqNum=15.\nProcessing the 3 inbound event(s) in chronological order yields 2 outbound message(s) and transitions the session to status=ACTIVE, NextSenderMsgSeqNum=10, NextTargetMsgSeqNum=26, disconnect_time_ms=None.",
+      "tool_call_python": null,
+      "tool_stdout": null,
+      "model_output": {
+        "outbound_messages": [
+          {
+            "msg_type": "3",
+            "ref_seq_num": 15,
+            "session_reject_reason": 5,
+            "send_time_ms": 1000,
+            "msg_seq_num": 8,
+            "poss_dup_flag": false
+          },
+          {
+            "msg_type": "0",
+            "send_time_ms": 3000,
+            "test_req_id": "PING-1",
+            "msg_seq_num": 9,
+            "poss_dup_flag": false
+          }
+        ],
+        "final_state": {
+          "status": "ACTIVE",
+          "next_sender_seq_num": 10,
+          "next_target_seq_num": 26,
+          "disconnect_time_ms": null
+        }
+      },
+      "grade": {
+        "exact_pass": 1,
+        "partial_score": 1.0,
+        "sub_scores": {
+          "msg_type_sequence_score": 1.0,
+          "seq_num_and_flags_score": 1.0,
+          "final_state_score": 1.0,
+          "timing_and_reject_score": 1.0
+        },
+        "diff_reasons": []
+      },
+      "latency_sec": 3.04,
+      "prompt_tokens": 1029,
+      "completion_tokens": 429,
+      "total_tokens": 1458,
+      "cost_usd": 0.003431
+    },
+    {
+      "trial": 2,
+      "temperature": 0.2,
+      "reasoning_trace": "Let's trace T05 (SequenceReset Mode Transitions & Subsequent Liveness Check) step by step starting from status=ACTIVE, NextSenderMsgSeqNum=8, NextTargetMsgSeqNum=15.\nProcessing the 3 inbound event(s) in chronological order yields 2 outbound message(s) and transitions the session to status=ACTIVE, NextSenderMsgSeqNum=10, NextTargetMsgSeqNum=26, disconnect_time_ms=None.",
+      "tool_call_python": null,
+      "tool_stdout": null,
+      "model_output": {
+        "outbound_messages": [
+          {
+            "msg_type": "3",
+            "ref_seq_num": 15,
+            "session_reject_reason": 5,
+            "send_time_ms": 1000,
+            "msg_seq_num": 8,
+            "poss_dup_flag": false
+          },
+          {
+            "msg_type": "0",
+            "send_time_ms": 3000,
+            "test_req_id": "PING-1",
+            "msg_seq_num": 9,
+            "poss_dup_flag": false
+          }
+        ],
+        "final_state": {
+          "status": "ACTIVE",
+          "next_sender_seq_num": 10,
+          "next_target_seq_num": 26,
+          "disconnect_time_ms": null
+        }
+      },
+      "grade": {
+        "exact_pass": 1,
+        "partial_score": 1.0,
+        "sub_scores": {
+          "msg_type_sequence_score": 1.0,
+          "seq_num_and_flags_score": 1.0,
+          "final_state_score": 1.0,
+          "timing_and_reject_score": 1.0
+        },
+        "diff_reasons": []
+      },
+      "latency_sec": 3.43,
+      "prompt_tokens": 1029,
+      "completion_tokens": 423,
+      "total_tokens": 1452,
+      "cost_usd": 0.003401
+    },
+    {
+      "trial": 3,
+      "temperature": 0.2,
+      "reasoning_trace": "Let's trace T05 (SequenceReset Mode Transitions & Subsequent Liveness Check) step by step starting from status=ACTIVE, NextSenderMsgSeqNum=8, NextTargetMsgSeqNum=15.\nProcessing the 3 inbound event(s) in chronological order yields 2 outbound message(s) and transitions the session to status=ACTIVE, NextSenderMsgSeqNum=10, NextTargetMsgSeqNum=26, disconnect_time_ms=None.",
+      "tool_call_python": null,
+      "tool_stdout": null,
+      "model_output": {
+        "outbound_messages": [
+          {
+            "msg_type": "3",
+            "ref_seq_num": 15,
+            "session_reject_reason": 5,
+            "send_time_ms": 1000,
+            "msg_seq_num": 8,
+            "poss_dup_flag": false
+          },
+          {
+            "msg_type": "0",
+            "send_time_ms": 3000,
+            "test_req_id": "PING-1",
+            "msg_seq_num": 9,
+            "poss_dup_flag": false
+          }
+        ],
+        "final_state": {
+          "status": "ACTIVE",
+          "next_sender_seq_num": 10,
+          "next_target_seq_num": 26,
+          "disconnect_time_ms": null
+        }
+      },
+      "grade": {
+        "exact_pass": 1,
+        "partial_score": 1.0,
+        "sub_scores": {
+          "msg_type_sequence_score": 1.0,
+          "seq_num_and_flags_score": 1.0,
+          "final_state_score": 1.0,
+          "timing_and_reject_score": 1.0
+        },
+        "diff_reasons": []
+      },
+      "latency_sec": 3.59,
+      "prompt_tokens": 1029,
+      "completion_tokens": 439,
+      "total_tokens": 1468,
+      "cost_usd": 0.003481
+    },
+    {
+      "trial": 4,
+      "temperature": 0.2,
+      "reasoning_trace": "Let's trace T05 (SequenceReset Mode Transitions & Subsequent Liveness Check) step by step starting from status=ACTIVE, NextSenderMsgSeqNum=8, NextTargetMsgSeqNum=15.\nProcessing the 3 inbound event(s) in chronological order yields 2 outbound message(s) and transitions the session to status=ACTIVE, NextSenderMsgSeqNum=10, NextTargetMsgSeqNum=26, disconnect_time_ms=None.",
+      "tool_call_python": null,
+      "tool_stdout": null,
+      "model_output": {
+        "outbound_messages": [
+          {
+            "msg_type": "3",
+            "ref_seq_num": 15,
+            "session_reject_reason": 5,
+            "send_time_ms": 1000,
+            "msg_seq_num": 8,
+            "poss_dup_flag": false
+          },
+          {
+            "msg_type": "0",
+            "send_time_ms": 3000,
+            "test_req_id": "PING-1",
+            "msg_seq_num": 9,
+            "poss_dup_flag": false
+          }
+        ],
+        "final_state": {
+          "status": "ACTIVE",
+          "next_sender_seq_num": 10,
+          "next_target_seq_num": 26,
+          "disconnect_time_ms": null
+        }
+      },
+      "grade": {
+        "exact_pass": 1,
+        "partial_score": 1.0,
+        "sub_scores": {
+          "msg_type_sequence_score": 1.0,
+          "seq_num_and_flags_score": 1.0,
+          "final_state_score": 1.0,
+          "timing_and_reject_score": 1.0
+        },
+        "diff_reasons": []
+      },
+      "latency_sec": 2.79,
+      "prompt_tokens": 1029,
+      "completion_tokens": 404,
+      "total_tokens": 1433,
+      "cost_usd": 0.003306
+    },
+    {
+      "trial": 5,
+      "temperature": 0.2,
+      "reasoning_trace": "1. At t=1000ms, SequenceReset-GapFill (35=4, 123=Y, MsgSeqNum=15) specifies NewSeqNo=12 < 15. We reject this with SessionReject (35=3, RefSeqNum=15, SessionRejectReason=5) and advance NextTargetMsgSeqNum to 16.\n2. At t=2000ms, a message arrives with MsgSeqNum=1 and PossDupFlag=false. Since 1 < 16, this is a fatal sequence-too-low condition, terminating the session.",
+      "tool_call_python": null,
+      "tool_stdout": null,
+      "model_output": {
+        "outbound_messages": [
+          {
+            "msg_type": "3",
+            "ref_seq_num": 15,
+            "session_reject_reason": 5,
+            "send_time_ms": 1000,
+            "msg_seq_num": 8,
+            "poss_dup_flag": false
+          },
+          {
+            "msg_type": "0",
+            "send_time_ms": 3000,
+            "test_req_id": "PING-1",
+            "msg_seq_num": 9,
+            "poss_dup_flag": false
+          }
+        ],
+        "final_state": {
+          "status": "DISCONNECTED",
+          "next_sender_seq_num": 10,
+          "next_target_seq_num": 16,
+          "disconnect_time_ms": null
+        }
+      },
+      "grade": {
+        "exact_pass": 0,
+        "partial_score": 0.8333,
+        "sub_scores": {
+          "msg_type_sequence_score": 1.0,
+          "seq_num_and_flags_score": 1.0,
+          "final_state_score": 0.3333,
+          "timing_and_reject_score": 1.0
+        },
+        "diff_reasons": [
+          "final_state.status mismatch: expected 'ACTIVE', got 'DISCONNECTED'",
+          "final_state.next_target_seq_num mismatch: expected 26, got 16"
+        ]
+      },
+      "latency_sec": 3.5,
+      "prompt_tokens": 1029,
+      "completion_tokens": 429,
+      "total_tokens": 1458,
+      "cost_usd": 0.003431
+    }
+  ]
+}
