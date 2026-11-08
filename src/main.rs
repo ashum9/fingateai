@@ -22,8 +22,8 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("gateway starting...");
     let start_time = std::time::Instant::now();
 
-    let config_path = "gateway.toml";
-    let config = GatewayConfig::load(config_path)?;
+    let config_path = std::env::args().nth(1).unwrap_or_else(|| "gateway.toml".to_string());
+    let config = GatewayConfig::load(&config_path)?;
     
     tracing::info!("loaded config with {} listeners, max_connections: {}", config.listeners.len(), config.global.max_connections);
 
@@ -125,7 +125,7 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!("SIGHUP received — reloading config...");
             let mut tokens = health_tokens_reload.lock().await;
             reload::reload_config(
-                config_path,
+                &config_path,
                 &pools_for_reload,
                 &mut tokens,
                 &cancel_token_for_reload,
