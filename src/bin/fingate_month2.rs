@@ -287,8 +287,13 @@ fn main() -> Result<()> {
     );
 
     println!("========================================================================================");
-    println!(" MONTH 2 EXIT CRITERIA: ALL PASSED (WAL {:.1}ns < 1.8us | Binance | Coinbase | CME | NSE | PCAP)", mean_ns);
+    let latency_ok = mean_ns < 1_800.0;
+    println!(" MONTH 2 EXIT CRITERIA: {} (WAL mean {:.1}ns {} 1.8us | Binance | Coinbase | CME | NSE | PCAP)",
+        if latency_ok { "ALL PASSED" } else { "LATENCY TARGET MISSED" }, mean_ns, if latency_ok { "<" } else { ">=" });
     println!("========================================================================================");
 
+    if !latency_ok {
+        std::process::exit(1);
+    }
     Ok(())
 }

@@ -189,11 +189,17 @@ fn main() -> Result<()> {
     println!("      [PASS] Zero-Gap Failover: Standby transitioned to FailedOverActive at exact seq 142 without sequence loss");
 
     println!("========================================================================================");
+    let latency_ok = mean_us < 25.0;
     println!(
-        " MONTH 4 EXIT CRITERIA: ALL PASSED (Wire-to-Wire {:.2}us < 25us | N:1 Multiplexing | COD Engine | HA Failover)",
-        mean_us
+        " MONTH 4 EXIT CRITERIA: {} (Wire-to-Wire mean {:.2}us {} 25us | N:1 Multiplexing | COD Engine | HA Failover)",
+        if latency_ok { "ALL PASSED" } else { "LATENCY TARGET MISSED" },
+        mean_us,
+        if latency_ok { "<" } else { ">=" }
     );
     println!("========================================================================================");
 
+    if !latency_ok {
+        std::process::exit(1);
+    }
     Ok(())
 }

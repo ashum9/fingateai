@@ -125,11 +125,17 @@ fn main() -> Result<()> {
     println!("      [PASS] Rendered Prometheus Scrape Payload:\n{}", prom_text.lines().map(|l| format!("        {}", l)).collect::<Vec<_>>().join("\n"));
 
     println!("========================================================================================");
+    let latency_ok = mean_us < 50.0;
     println!(
-        " MONTH 5 EXIT CRITERIA: ALL PASSED (Kill Switch {:.2}us < 50us | 6/6 Layers Verified | Prometheus)",
-        mean_us
+        " MONTH 5 EXIT CRITERIA: {} (Kill Switch mean {:.2}us {} 50us | 6/6 Layers Verified | Prometheus)",
+        if latency_ok { "ALL PASSED" } else { "LATENCY TARGET MISSED" },
+        mean_us,
+        if latency_ok { "<" } else { ">=" }
     );
     println!("========================================================================================");
 
+    if !latency_ok {
+        std::process::exit(1);
+    }
     Ok(())
 }

@@ -196,11 +196,17 @@ fn main() -> Result<()> {
     println!("      [PASS] Saved Markdown Report to '{}' ({} lines)", report_path.display(), md_report.lines().count());
 
     println!("========================================================================================");
+    let latency_ok = mean_ns < 450.0;
     println!(
-        " MONTH 3 EXIT CRITERIA: ALL PASSED (5-Check Risk {:.1}ns < 450ns | SEC 15c3-5 | MiFID II RTS 6 | Signed Audit)",
-        mean_ns
+        " MONTH 3 EXIT CRITERIA: {} (5-Check Risk mean {:.1}ns {} 450ns | SEC 15c3-5 | MiFID II RTS 6 | Signed Audit)",
+        if latency_ok { "ALL PASSED" } else { "LATENCY TARGET MISSED" },
+        mean_ns,
+        if latency_ok { "<" } else { ">=" }
     );
     println!("========================================================================================");
 
+    if !latency_ok {
+        std::process::exit(1);
+    }
     Ok(())
 }
