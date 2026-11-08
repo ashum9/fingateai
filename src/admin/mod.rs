@@ -1,3 +1,5 @@
+pub mod control;
+
 use arc_swap::ArcSwap;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -10,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::backend::pool::BackendPool;
 use crate::metrics::Metrics;
 
-const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+const DASHBOARD_HTML: &str = include_str!("../dashboard.html");
 
 /// Lightweight admin HTTP server — serves the dashboard and JSON stats.
 /// Completely isolated from the data path.
