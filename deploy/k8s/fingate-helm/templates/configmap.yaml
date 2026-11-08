@@ -6,20 +6,23 @@ metadata:
     app.kubernetes.io/name: fingate-gateway
     app.kubernetes.io/instance: {{ .Release.Name }}
 data:
+  # Must match the GatewayConfig schema in src/config.rs (validated by
+  # tests/deploy_manifests_test.rs).
   fingate.toml: |
     [global]
-    wal_path = "{{ .Values.config.walPath }}"
-    admin_token = "{{ .Values.config.adminToken }}"
+    max_connections = {{ .Values.config.maxConnections }}
     admin_listen = "0.0.0.0:{{ .Values.service.adminPort }}"
-    telemetry_listen = "0.0.0.0:{{ .Values.service.telemetryPort }}"
 
-    [reconciliation]
-    max_drift_shares = {{ .Values.config.maxDriftShares }}
-    max_drift_duration_ms = {{ .Values.config.maxDriftDurationMs }}
-    halt_on_phantom_fill = {{ .Values.config.haltOnPhantomFill }}
+    [[listeners]]
+    name = "fix-ingress"
+    listen = "0.0.0.0:{{ .Values.service.fixPort }}"
+    backends = {{ .Values.config.backends | toJson }}
+    strategy = "{{ .Values.config.strategy }}"
+    connect_timeout_ms = {{ .Values.config.connectTimeoutMs }}
 
-    [risk]
-    max_single_order_notional = 1000000.0
-    daily_gross_ceiling = 10000000.0
-    max_rate_ops = 50
-    burst_tolerance_ops = 100
+    [listeners.health_check]
+    enabled = true
+    interval_ms = 2000
+    timeout_ms = 500
+    healthy_threshold = 2
+    unhealthy_threshold = 3

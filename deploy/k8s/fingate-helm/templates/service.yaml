@@ -10,15 +10,11 @@ spec:
   ports:
     - name: fix-ingress
       port: {{ .Values.service.fixPort }}
-      targetPort: 9898
-      protocol: TCP
-    - name: telemetry
-      port: {{ .Values.service.telemetryPort }}
-      targetPort: 9899
+      targetPort: {{ .Values.service.fixPort }}
       protocol: TCP
     - name: admin-control
       port: {{ .Values.service.adminPort }}
-      targetPort: 8080
+      targetPort: {{ .Values.service.adminPort }}
       protocol: TCP
   selector:
     app.kubernetes.io/name: fingate-gateway

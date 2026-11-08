@@ -11,7 +11,7 @@ User=fingate
 Group=fingate
 
 # Core execution command
-ExecStart=/usr/local/bin/fingate --config /etc/fingate/fingate.toml
+ExecStart=/usr/local/bin/fingate /etc/fingate/fingate.toml
 Restart=always
 RestartSec=1s
 
@@ -38,7 +38,9 @@ ReadWritePaths=/var/log/fingate /var/run/fingate /var/lib/fingate/wal
 
 # Environment
 Environment=RUST_LOG=info
-Environment=FINGATE_WAL_PATH=/var/lib/fingate/wal
+# Provides FINGATE_ADMIN_TOKEN (chmod 600, owned by root). Optional: without it the
+# authenticated control-plane endpoints are disabled.
+EnvironmentFile=-/etc/fingate/fingate.env
 
 # Graceful termination (allows clean Logout 35=5 and Cancel-on-Disconnect trigger)
 KillSignal=SIGTERM

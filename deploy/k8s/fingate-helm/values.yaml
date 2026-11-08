@@ -27,7 +27,6 @@ securityContext:
 service:
   type: ClusterIP
   fixPort: 9898
-  telemetryPort: 9899
   adminPort: 8080
 
 resources:
@@ -50,8 +49,14 @@ tolerations:
     effect: "NoSchedule"
 
 config:
-  walPath: "/var/lib/fingate/wal"
-  adminToken: "secret_admin_token_2026"
-  maxDriftShares: 50
-  maxDriftDurationMs: 100
-  haltOnPhantomFill: true
+  maxConnections: 10000
+  backends:
+    - "127.0.0.1:9001"
+  strategy: "round_robin"
+  connectTimeoutMs: 1000
+
+# Admin bearer token for /api/v1/killswitch/* and reproducer export.
+# Never commit a real value; prefer an existing Secret with key FINGATE_ADMIN_TOKEN.
+adminToken:
+  existingSecret: ""
+  value: ""

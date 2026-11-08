@@ -32,12 +32,13 @@ spec:
               add:
                 {{- toYaml .Values.securityContext.capabilities.add | nindent 16 }}
           ports:
-            - containerPort: 9898
+            - containerPort: {{ .Values.service.fixPort }}
               name: fix-ingress
-            - containerPort: 9899
-              name: telemetry
-            - containerPort: 8080
+            - containerPort: {{ .Values.service.adminPort }}
               name: admin-control
+          envFrom:
+            - secretRef:
+                name: {{ .Values.adminToken.existingSecret | default (printf "%s-admin" .Release.Name) }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
@@ -48,13 +49,13 @@ spec:
           livenessProbe:
             httpGet:
               path: /healthz
-              port: 8080
+              port: admin-control
             initialDelaySeconds: 3
             periodSeconds: 5
           readinessProbe:
             httpGet:
               path: /readyz
-              port: 8080
+              port: admin-control
             initialDelaySeconds: 2
             periodSeconds: 3
       volumes:
