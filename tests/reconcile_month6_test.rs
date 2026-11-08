@@ -326,3 +326,140 @@ fn test_month6_end_to_end_six_month_full_platform_integration() {
     assert_eq!(reconcile_engine.get_position("NVDA").unwrap().drift(), 0);
     assert!(!reconcile_engine.is_kill_switch_tripped());
 }
+
+// -----------------------------------------------------------------------------
+// Regression tests added during verification
+// -----------------------------------------------------------------------------
+
+fn dc(exec_id: &str, cl: &str, sym: &str, side: u8, exec_type: char, last: u64, px: f64, cum: u64, leaves: u64) -> DropCopyExecutionReport {
+    DropCopyExecutionReport {
+        exec_id: exec_id.to_string(),
+        order_id: format!("V-{}", cl),
+        cl_ord_id: cl.to_string(),
+        symbol: sym.to_string(),
+        side,
+        exec_type,
+        ord_status: exec_type,
+        last_qty: last,
+        last_px: px,
+        cum_qty: cum,
+        leaves_qty: leaves,
+        timestamp_ns: 0,
+        venue: "TEST".to_string(),
+    }
+}
+
+#[test]
+fn test_verify_duplicate_exec_id_is_idempotent() {
+    let mut e = ReconciliationEngine::new(ReconcileConfig::default());
+    e.register_internal_order("A", 1, "AAPL", 1, 100, 150.0, 0);
+    e.record_internal_fill("A", 100, 150.0, 0, 1).unwrap();
+    let r = dc("EX-1", "A", "AAPL", 1, '2', 100, 150.0, 100, 0);
+    assert!(matches!(e.ingest_drop_copy_report(&r, 2), ReconciliationOutcome::Matched { .. }));
+    // Retransmitted 10 times: position must not move.
+    for _ in 0..10 {
+        assert!(matches!(e.ingest_drop_copy_report(&r, 3), ReconciliationOutcome::DuplicateExecId { .. }));
+    }
+    assert_eq!(e.get_position("AAPL").unwrap().drop_copy_net_pos, 100);
+    assert_eq!(e.get_position("AAPL").unwrap().drift(), 0);
+    assert_eq!(e.summary().duplicate_exec_ids_count, 10);
+}
+
+#[test]
+fn test_verify_overfill_trips_kill_switch() {
+    let mut e = ReconciliationEngine::new(ReconcileConfig::default());
+    e.register_internal_order("A", 1, "AAPL", 1, 100, 150.0, 0);
+    e.record_internal_fill("A", 100, 150.0, 0, 1).unwrap();
+    e.ingest_drop_copy_report(&dc("EX-1", "A", "AAPL", 1, '2', 100, 150.0, 100, 0), 2);
+    let out = e.ingest_drop_copy_report(&dc("EX-2", "A", "AAPL", 1, '2', 100, 150.0, 200, 0), 3);
+    assert!(matches!(out, ReconciliationOutcome::Overfill { ordered_qty: 100, drop_copy_cum_qty: 200, .. }));
+    assert!(e.is_kill_switch_tripped());
+    assert_eq!(e.get_position("AAPL").unwrap().drop_copy_net_pos, 200, "overfill exposure is real");
+}
+
+#[test]
+fn test_verify_cum_qty_gap_books_missing_exposure() {
+    let mut e = ReconciliationEngine::new(ReconcileConfig::default());
+    e.register_internal_order("A", 1, "AAPL", 1, 100, 150.0, 0);
+    e.record_internal_fill("A", 30, 150.0, 70, 1).unwrap();
+    // We never saw the 10- and 20-share drop-copy reports; venue now reports cum=30.
+    let out = e.ingest_drop_copy_report(&dc("EX-3", "A", "AAPL", 1, '1', 10, 150.0, 30, 70), 2);
+    assert!(matches!(out, ReconciliationOutcome::CumQtyGap { expected_cum_qty: 10, reported_cum_qty: 30, .. }));
+    assert_eq!(e.get_position("AAPL").unwrap().drop_copy_net_pos, 30);
+    assert_eq!(e.get_position("AAPL").unwrap().drift(), 0);
+}
+
+#[test]
+fn test_verify_price_deviation_still_moves_position() {
+    let mut e = ReconciliationEngine::new(ReconcileConfig::default());
+    e.register_internal_order("A", 1, "TSLA", 1, 100, 100.0, 0);
+    e.record_internal_fill("A", 100, 100.0, 0, 1).unwrap();
+    let out = e.ingest_drop_copy_report(&dc("EX-1", "A", "TSLA", 1, '2', 100, 110.0, 100, 0), 2);
+    assert!(matches!(out, ReconciliationOutcome::PriceDeviation { .. }));
+    assert_eq!(e.get_position("TSLA").unwrap().drift(), 0, "fill at a bad price is still a fill");
+}
+
+#[test]
+fn test_verify_fill_with_cancelled_ord_status_is_not_dropped() {
+    // IOC partial: ExecType=F (trade) with OrdStatus=4 (remainder cancelled).
+    let mut e = ReconciliationEngine::new(ReconcileConfig::default());
+    e.register_internal_order("A", 1, "AAPL", 1, 100, 150.0, 0);
+    e.record_internal_fill("A", 40, 150.0, 0, 1).unwrap();
+    let mut r = dc("EX-1", "A", "AAPL", 1, 'F', 40, 150.0, 40, 0);
+    r.ord_status = '4';
+    assert!(matches!(e.ingest_drop_copy_report(&r, 2), ReconciliationOutcome::Matched { reconciled_qty: 40, .. }));
+    assert_eq!(e.get_position("AAPL").unwrap().drop_copy_net_pos, 40);
+}
+
+#[test]
+fn test_verify_notional_drift_threshold_is_enforced() {
+    let cfg = ReconcileConfig {
+        max_drift_shares: 1_000_000,
+        max_drift_notional_usd: 10_000.0,
+        max_drift_duration: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let mut e = ReconciliationEngine::new(cfg);
+    e.register_internal_order("A", 1, "BRK", 1, 10, 5_000.0, 0);
+    e.record_internal_fill("A", 10, 5_000.0, 0, 0).unwrap(); // $50k internal, 0 on drop-copy
+    assert!(!e.check_drift_timeouts(0));
+    assert!(e.check_drift_timeouts(150_000_000), "10 shares x $5,000 = $50k > $10k limit");
+}
+
+#[test]
+fn test_verify_empty_admin_token_never_authenticates() {
+    let cp = ControlPlaneState::new("");
+    let mut h = HashMap::new();
+    h.insert("authorization".to_string(), "Bearer ".to_string());
+    assert_eq!(cp.handle_request("POST", "/api/v1/killswitch/trip", &h, "").status_code, 401);
+    h.insert("authorization".to_string(), "".to_string());
+    assert_eq!(cp.handle_request("POST", "/api/v1/killswitch/trip", &h, "").status_code, 401);
+}
+
+#[test]
+fn test_verify_risk_headroom_is_reported_not_hardcoded() {
+    use traffic_gateway::admin::control::RiskHeadroomSnapshot;
+    let cp = ControlPlaneState::new("t");
+    let none = HashMap::new();
+    assert_eq!(cp.handle_request("GET", "/api/v1/risk/headroom", &none, "").status_code, 503);
+    cp.update_risk_headroom(RiskHeadroomSnapshot {
+        max_notional_single_order: 1.0,
+        gross_daily_credit_limit: 2.0,
+        utilized_daily_credit: 0.5,
+        available_daily_credit: 1.5,
+        mifid_otr_ratio: 3.0,
+        mifid_otr_limit: 10.0,
+        gcra_tokens_remaining: 7,
+    });
+    let r = cp.handle_request("GET", "/api/v1/risk/headroom", &none, "");
+    assert_eq!(r.status_code, 200);
+    assert!(r.body.contains("\"gcra_tokens_remaining\":7"));
+    // Reproducer captures real recorded frames, not a canned one.
+    cp.record_wire_frame("8=FIX.4.4|9=5|35=0|10=000|");
+    let mut auth = HashMap::new();
+    auth.insert("authorization".to_string(), "Bearer t".to_string());
+    cp.handle_request("POST", "/api/v1/killswitch/trip", &auth, "x");
+    let rep = cp.handle_request("GET", "/api/v1/reproducer/export", &auth, "");
+    assert!(rep.body.contains("35=0"));
+    assert!(!rep.body.contains("Emergency Shutdown"));
+}

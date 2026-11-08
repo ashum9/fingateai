@@ -1,7 +1,7 @@
 //! FinGate Month 6 Production GA Benchmark & Platform Demonstration
 //!
 //! Evaluates:
-//! 1. Real-Time Drop-Copy Reconciliation: 50,000 FIX 35=8 reports scanned & reconciled (< 350 ns mean).
+//! 1. Real-Time Drop-Copy Reconciliation: 50,000 FIX 35=8 partial-fill reports parsed & reconciled.
 //! 2. Sub-100ms Drift-Triggered Automated Emergency Halt & Phantom Fill Detection.
 //! 3. Enterprise Control Plane: Health/Readiness probes, authenticated emergency trip/reset, reproducer export.
 //! 4. Deployment Packaging verification (Docker, systemd, Kubernetes Helm).
@@ -35,17 +35,17 @@ fn main() {
     let mut engine = ReconciliationEngine::new(config);
     let mut hist = Histogram::<u64>::new_with_bounds(1, 100_000_000, 3).unwrap();
 
-    // Pre-populate internal orders for 5,000 distinct orders
+    // Pre-populate internal orders for 5,000 distinct orders (100 shares each)
     let base_time_ns = 1_700_000_000_000_000_000u64;
-    for i in 0..5_000 {
+    let num_orders = 5_000usize;
+    let fills_per_order = 10usize;
+    let fill_qty = 10u64;
+    for i in 0..num_orders {
         let cl_ord_id = format!("ORD-{}", i);
         let symbol = if i % 2 == 0 { "AAPL" } else { "MSFT" };
         let side = if i % 4 == 0 { 2 } else { 1 };
-        let qty = 100;
         let px = 150.0 + (i % 20) as f64;
-        engine.register_internal_order(&cl_ord_id, 1, symbol, side, qty, px, base_time_ns);
-        // Record internal fill
-        let _ = engine.record_internal_fill(&cl_ord_id, qty, px, 0, base_time_ns + 1_000);
+        engine.register_internal_order(&cl_ord_id, 1, symbol, side, 100, px, base_time_ns);
     }
 
     // Helper to format compliant wire frame with valid BodyLength and CheckSum
@@ -59,30 +59,42 @@ fn main() {
         format!("{}10={:03}\x01", prefix, cs).into_bytes()
     }
 
-    // Prepare 50,000 raw wire FIX execution reports
-    let num_reports = 50_000;
+    // Prepare 50,000 raw wire FIX execution reports: every order fills in 10 partials
+    // of 10 shares, with CumQty (14) / LeavesQty (151) progressing like a real venue.
+    let num_reports = num_orders * fills_per_order;
     let mut fix_wire_buffers = Vec::with_capacity(num_reports);
     for i in 0..num_reports {
-        let order_idx = i % 5_000;
+        let order_idx = i % num_orders;
+        let k = (i / num_orders) as u64 + 1;
+        let cum = k * fill_qty;
+        let leaves = 100 - cum;
+        let (exec_type, ord_status) = if leaves == 0 { ("2", "2") } else { ("1", "1") };
         let cl_ord_id = format!("ORD-{}", order_idx);
         let symbol = if order_idx % 2 == 0 { "AAPL" } else { "MSFT" };
         let side = if order_idx % 4 == 0 { "2" } else { "1" };
         let px = 150.0 + (order_idx % 20) as f64;
         let body = format!(
-            "35=8\x0134={}\x0149=EXCHANGE\x0156=FINGATE\x0111={}\x0117=EXEC-{}\x0137=EXORD-{}\x01150=2\x0139=2\x0155={}\x0154={}\x0132=100\x0131={:.2}\x0114=100\x01151=0\x01",
-            i + 1, cl_ord_id, i, i, symbol, side, px
+            "35=8\x0134={}\x0149=EXCHANGE\x0156=FINGATE\x0111={}\x0117=EXEC-{}\x0137=EXORD-{}\x01150={}\x0139={}\x0155={}\x0154={}\x0132={}\x0131={:.2}\x0114={}\x01151={}\x01",
+            i + 1, cl_ord_id, i, order_idx, exec_type, ord_status, symbol, side, fill_qty, px, cum, leaves
         );
         fix_wire_buffers.push(format_fix_frame(&body));
     }
 
-    // Benchmark parsing + reconciliation
+    // Benchmark parsing + reconciliation (internal ack recorded first, outside the timer)
     for (i, wire_bytes) in fix_wire_buffers.iter().enumerate() {
+        let order_idx = i % num_orders;
+        let k = (i / num_orders) as u64 + 1;
+        let px = 150.0 + (order_idx % 20) as f64;
+        let now = base_time_ns + (i as u64 * 10);
+        engine
+            .record_internal_fill(&format!("ORD-{}", order_idx), fill_qty, px, 100 - k * fill_qty, now)
+            .expect("internal fill");
+
         let start = Instant::now();
         let view = FixWireView::parse_and_validate(wire_bytes).expect("wire parsing failed");
-        let report = DropCopyExecutionReport::from_fix_wire(&view, base_time_ns + (i as u64 * 10), "NASDAQ_DROPCOPY")
+        let report = DropCopyExecutionReport::from_fix_wire(&view, now, "NASDAQ_DROPCOPY")
             .expect("drop copy wire parse failed");
-
-        let outcome = engine.ingest_drop_copy_report(&report, base_time_ns + (i as u64 * 10));
+        let outcome = engine.ingest_drop_copy_report(&report, now);
         let elapsed_ns = start.elapsed().as_nanos() as u64;
         let _ = hist.record(elapsed_ns.max(1));
 
@@ -93,13 +105,26 @@ fn main() {
     }
 
     let summary = engine.summary();
+    assert_eq!(summary.max_observed_drift_shares, 0, "consistent stream must leave zero drift");
+    assert!(!engine.is_kill_switch_tripped());
     println!("    Processed Reports:       {}", summary.total_reports_processed);
     println!("    Matched Fills:           {}", summary.matched_fills_count);
-    println!("    Mean Reconcile Latency:  {:.1} ns", hist.mean());
+    println!("    Residual Position Drift: {} shares (AAPL/MSFT books balanced)", summary.max_observed_drift_shares);
+    println!("    Mean Reconcile Latency:  {:.1} ns (wire parse + reconcile)", hist.mean());
     println!("    p50 Latency:             {} ns", hist.value_at_quantile(0.50));
     println!("    p90 Latency:             {} ns", hist.value_at_quantile(0.90));
     println!("    p99 Latency:             {} ns", hist.value_at_quantile(0.99));
     println!("    p99.9 Latency:           {} ns", hist.value_at_quantile(0.999));
+
+    // Idempotency: replaying the entire drop-copy stream must not move positions.
+    for wire_bytes in fix_wire_buffers.iter().take(1_000) {
+        let view = FixWireView::parse_and_validate(wire_bytes).unwrap();
+        let report = DropCopyExecutionReport::from_fix_wire(&view, base_time_ns, "NASDAQ_DROPCOPY").unwrap();
+        let outcome = engine.ingest_drop_copy_report(&report, base_time_ns + 1_000_000);
+        assert!(matches!(outcome, ReconciliationOutcome::DuplicateExecId { .. }));
+    }
+    assert_eq!(engine.summary().max_observed_drift_shares, 0);
+    println!("    [PASS] Replayed 1,000 drop-copy reports: all deduplicated by ExecID, 0 drift");
 
     // -------------------------------------------------------------------------
     // Benchmark 2: Drift Detection & Automated Emergency Halt
@@ -166,6 +191,11 @@ fn main() {
     let t_101ms = t0 + 101_000_000;
     let halted_at_101 = engine.check_drift_timeouts(t_101ms);
     assert!(halted_at_101, "Must trigger emergency halt when drift exceeds 100ms!");
+    assert!(
+        engine.trip_reason().unwrap_or("").contains("Position drift on AAPL of 800 shares"),
+        "halt must be attributed to the injected AAPL drift, got: {:?}",
+        engine.trip_reason()
+    );
     println!("    [PASS] 800 shares position drift triggered automated halt at T+101ms!");
     println!("           Reason: {}", engine.trip_reason().unwrap_or(""));
 
