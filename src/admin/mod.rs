@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::backend::pool::BackendPool;
 use crate::metrics::Metrics;
+use control::ControlPlaneState;
 
 const DASHBOARD_HTML: &str = include_str!("../dashboard.html");
 
@@ -23,6 +24,7 @@ pub fn start_admin_server(
     listener_addrs: HashMap<String, String>,
     start_time: Instant,
     cancel_token: CancellationToken,
+    control_plane: Arc<ControlPlaneState>,
 ) {
     tokio::spawn(async move {
         let listener = match TcpListener::bind(&listen_addr).await {
@@ -46,14 +48,32 @@ pub fn start_admin_server(
                             let metrics = metrics.clone();
                             let pools_map = pools_map.clone();
                             let listener_addrs = listener_addrs.clone();
+                            let control_plane = control_plane.clone();
                             tokio::spawn(async move {
-                                let mut buf = [0u8; 1024];
+                                let mut buf = [0u8; 4096];
                                 let n = match stream.read(&mut buf).await {
                                     Ok(n) if n > 0 => n,
                                     _ => return,
                                 };
                                 let request = String::from_utf8_lossy(&buf[..n]);
                                 let first_line = request.lines().next().unwrap_or("");
+
+                                // Control-plane routes (health probes, sessions, risk, kill switch).
+                                let mut parts = first_line.split_whitespace();
+                                let method = parts.next().unwrap_or("");
+                                let path = parts.next().unwrap_or("");
+                                if path == "/healthz" || path == "/readyz" || path.starts_with("/api/v1/") {
+                                    let (head, req_body) = request.split_once("\r\n\r\n").unwrap_or((&request, ""));
+                                    let headers: HashMap<String, String> = head
+                                        .lines()
+                                        .skip(1)
+                                        .filter_map(|l| l.split_once(':'))
+                                        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                                        .collect();
+                                    let resp = control_plane.handle_request(method, path, &headers, req_body);
+                                    let _ = stream.write_all(&resp.to_http1_wire()).await;
+                                    return;
+                                }
 
                                 let (status, content_type, body) = if first_line.starts_with("GET /api/stats") {
                                     let json = build_stats_json(&metrics, &pools_map, &listener_addrs, start_time);

@@ -97,7 +97,13 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Admin dashboard server
+    // Admin dashboard + control plane server. Mutating endpoints are disabled
+    // unless FINGATE_ADMIN_TOKEN is set.
+    let admin_token = std::env::var("FINGATE_ADMIN_TOKEN").unwrap_or_default();
+    if admin_token.is_empty() {
+        tracing::warn!("FINGATE_ADMIN_TOKEN not set: authenticated control-plane endpoints are disabled");
+    }
+    let control_plane = Arc::new(traffic_gateway::admin::control::ControlPlaneState::new(&admin_token));
     traffic_gateway::admin::start_admin_server(
         config.global.admin_listen.clone(),
         metrics.clone(),
@@ -105,6 +111,7 @@ async fn main() -> anyhow::Result<()> {
         listener_addrs,
         start_time,
         cancel_token.clone(),
+        control_plane,
     );
 
     // SIGHUP handler for config hot-reload

@@ -7,7 +7,7 @@
 //! - Authenticated emergency kill-switch trip & reset (`/api/v1/killswitch/trip`, `/api/v1/killswitch/reset`)
 //! - Reproducer export for post-mortem debugging (`/api/v1/reproducer/export`)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -114,7 +114,7 @@ pub struct ReproducerTraceDump {
     pub kill_switch_active: bool,
     pub last_wire_frames: Vec<String>,
     pub active_sessions: Vec<SessionInspectEntry>,
-    pub risk_headroom: RiskHeadroomSnapshot,
+    pub risk_headroom: Option<RiskHeadroomSnapshot>,
 }
 
 /// Shared state backing the Enterprise Control Plane.
@@ -127,7 +127,14 @@ pub struct ControlPlaneState {
     pub drop_copy_drift_shares: Arc<AtomicU64>,
     pub session_registry: parking_lot_stub::RwLock<HashMap<u32, SessionInspectEntry>>,
     pub last_reproducer: parking_lot_stub::RwLock<Option<ReproducerTraceDump>>,
+    /// Latest risk snapshot pushed by the risk engine (None until first report).
+    pub risk_headroom: parking_lot_stub::RwLock<Option<RiskHeadroomSnapshot>>,
+    /// Bounded ring of the most recent wire frames, captured into reproducers.
+    pub recent_frames: parking_lot_stub::RwLock<VecDeque<String>>,
 }
+
+/// Maximum number of recent wire frames retained for reproducer export.
+pub const RECENT_FRAME_CAPACITY: usize = 256;
 
 // Minimal portable RwLock helper to avoid external dependencies
 mod parking_lot_stub {
@@ -161,11 +168,36 @@ impl ControlPlaneState {
             drop_copy_drift_shares: Arc::new(AtomicU64::new(0)),
             session_registry: parking_lot_stub::RwLock::new(HashMap::new()),
             last_reproducer: parking_lot_stub::RwLock::new(None),
+            risk_headroom: parking_lot_stub::RwLock::new(None),
+            recent_frames: parking_lot_stub::RwLock::new(VecDeque::with_capacity(RECENT_FRAME_CAPACITY)),
         }
+    }
+
+    /// Publishes the latest risk snapshot (called by the risk engine owner thread).
+    pub fn update_risk_headroom(&self, snapshot: RiskHeadroomSnapshot) {
+        *self.risk_headroom.write() = Some(snapshot);
+    }
+
+    /// Records a wire frame into the bounded reproducer ring.
+    pub fn record_wire_frame(&self, frame: &str) {
+        let mut ring = self.recent_frames.write();
+        if ring.len() == RECENT_FRAME_CAPACITY {
+            ring.pop_front();
+        }
+        ring.push_back(frame.to_string());
+    }
+
+    /// Registers or updates a session entry for `/api/v1/sessions`.
+    pub fn upsert_session(&self, entry: SessionInspectEntry) {
+        self.session_registry.write().insert(entry.pod_id, entry);
     }
 
     /// Checks if the provided bearer authorization header matches.
     pub fn verify_auth(&self, auth_header: Option<&str>) -> bool {
+        // An unconfigured (empty) token must never authenticate anything.
+        if self.auth_token.is_empty() {
+            return false;
+        }
         match auth_header {
             Some(h) => {
                 let token = h.strip_prefix("Bearer ").unwrap_or(h).trim();
@@ -233,19 +265,12 @@ impl ControlPlaneState {
                 HttpResponse::ok_json(payload.to_string())
             }
 
-            ("GET", "/api/v1/risk/headroom") => {
-                let payload = serde_json::json!({
-                    "risk_mode": "INLINE_HARD_REJECT",
-                    "max_notional_single_order": 1_000_000.0,
-                    "gross_daily_credit_limit": 10_000_000.0,
-                    "utilized_daily_credit": 1_450_000.0,
-                    "available_daily_credit": 8_550_000.0,
-                    "mifid_otr_ratio": 2.4,
-                    "mifid_otr_limit": 10.0,
-                    "gcra_tokens_remaining": 48
-                });
-                HttpResponse::ok_json(payload.to_string())
-            }
+            ("GET", "/api/v1/risk/headroom") => match &*self.risk_headroom.read() {
+                Some(snap) => HttpResponse::ok_json(serde_json::to_string(snap).unwrap_or_default()),
+                None => HttpResponse::service_unavailable(
+                    r#"{"error": "risk engine has not reported a snapshot yet"}"#.to_string(),
+                ),
+            },
 
             ("POST", "/api/v1/killswitch/trip") => {
                 if !self.verify_auth(auth_header) {
@@ -270,19 +295,9 @@ impl ControlPlaneState {
                     timestamp_utc: now_utc,
                     reason: reason.clone(),
                     kill_switch_active: true,
-                    last_wire_frames: vec![
-                        "8=FIX.4.4\x019=58\x0135=5\x0134=99\x0158=Emergency Shutdown\x0110=123\x01".to_string(),
-                    ],
+                    last_wire_frames: self.recent_frames.read().iter().cloned().collect(),
                     active_sessions: self.session_registry.read().values().cloned().collect(),
-                    risk_headroom: RiskHeadroomSnapshot {
-                        max_notional_single_order: 1_000_000.0,
-                        gross_daily_credit_limit: 10_000_000.0,
-                        utilized_daily_credit: 1_450_000.0,
-                        available_daily_credit: 8_550_000.0,
-                        mifid_otr_ratio: 2.4,
-                        mifid_otr_limit: 10.0,
-                        gcra_tokens_remaining: 0,
-                    },
+                    risk_headroom: self.risk_headroom.read().clone(),
                 };
                 *self.last_reproducer.write() = Some(reproducer);
 
