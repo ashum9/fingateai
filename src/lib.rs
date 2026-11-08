@@ -11,3 +11,4 @@ pub mod wal;
 pub mod venue;
 pub mod risk;
 pub mod shield;
+pub mod killswitch;
