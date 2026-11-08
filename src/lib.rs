@@ -6,3 +6,6 @@ pub mod backend;
 pub mod reload;
 pub mod admin;
 pub mod env;
+pub mod fix;
+pub mod wal;
+pub mod venue;
