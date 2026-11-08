@@ -5,3 +5,4 @@ pub mod proxy;
 pub mod backend;
 pub mod reload;
 pub mod admin;
+pub mod env;
