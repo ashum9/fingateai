@@ -97,7 +97,6 @@ def load_dotenv_if_present() -> None:
             val = v.strip().strip('"').strip("'")
             if val:
                 os.environ.setdefault(k.strip(), val)
-    os.environ.setdefault("GEMINI_API_KEY", "AQ.Ab8RN6Kwbn5-i6rv68IErVvj1VHcS0-u8u5nh8W3DHi_zSsU_w")
 
 
 def build_system_prompt(condition: str) -> str:
