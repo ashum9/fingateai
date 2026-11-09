@@ -6,5 +6,6 @@
 //! - `standby`: Hot-standby active/passive gateway state synchronization and zero-gap failover.
 
 pub mod cod_engine;
+pub mod ingress;
 pub mod multiplexer;
 pub mod standby;

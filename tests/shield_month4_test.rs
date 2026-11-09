@@ -141,3 +141,119 @@ fn test_month4_hot_standby_replication_and_failover() {
     assert_eq!(standby.role, GatewayNodeRole::FailedOverActive);
     assert_eq!(standby.next_sender_seq, 15); // Exact continuity
 }
+
+#[tokio::test]
+async fn test_month4_live_tcp_ingress_pipeline() {
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::sync::Mutex;
+    use traffic_gateway::fix::wire::{FixFrameBuilder, FixTcpDefragmenter, FixWireView};
+    use traffic_gateway::risk::engine::{AccountRiskConfig, InstrumentRiskConfig, PreTradeRiskEngine};
+    use traffic_gateway::shield::ingress::SessionShieldTcpServer;
+    use traffic_gateway::shield::multiplexer::StrategyPodMultiplexer;
+
+    let mux = Arc::new(Mutex::new(StrategyPodMultiplexer::new("GW-TCP")));
+    let mut risk_raw = PreTradeRiskEngine::new();
+    risk_raw.register_account(AccountRiskConfig {
+        account_id: "SHIELD_MAIN_ACC".to_string(),
+        trading_group_id: 1,
+        gross_credit_limit: 10_000_000_000,
+        gcra_tau_ns: 100,
+        gcra_burst_limit_ns: 1_000_000_000,
+    });
+    risk_raw.register_instrument(
+        1,
+        InstrumentRiskConfig {
+            max_order_qty: 1_000,
+            max_order_notional: 100_000_000,
+            price_collar_bps: 1000,
+            reference_price: 95_000,
+        },
+    );
+    let risk = Arc::new(Mutex::new(risk_raw));
+
+    let server = SessionShieldTcpServer::bind("127.0.0.1:0", mux.clone(), risk, None)
+        .await
+        .expect("Should bind server");
+    let addr = server.local_addr;
+
+    let server_task = tokio::spawn(async move {
+        let _ = server.run().await;
+    });
+
+    let mut client = TcpStream::connect(addr).await.expect("Should connect to server");
+    client.set_nodelay(true).unwrap();
+
+    let mut defrag = FixTcpDefragmenter::new();
+    let mut buf = [0u8; 4096];
+
+    // 1. Send Logon (35=A)
+    let mut logon = FixFrameBuilder::new();
+    logon.push_str(35, "A");
+    logon.push_u64(34, 1);
+    logon.push_str(49, "STRAT-POD-1");
+    logon.push_str(56, "FINGATE");
+    logon.push_u64(108, 30);
+    client.write_all(&logon.finish_soh_bytes(false, false)).await.unwrap();
+
+    let n = client.read(&mut buf).await.unwrap();
+    let frames = defrag.feed(&buf[..n]);
+    assert_eq!(frames.len(), 1);
+    let v_logon = FixWireView::parse_and_validate(&frames[0]).unwrap();
+    assert_eq!(v_logon.msg_type(), Some("A"));
+    assert_eq!(v_logon.get_str(49), Some("FINGATE"));
+    assert_eq!(v_logon.get_str(56), Some("STRAT-POD-1"));
+
+    // 2. Send NewOrderSingle (35=D) - Valid order
+    let mut ord = FixFrameBuilder::new();
+    ord.push_str(35, "D");
+    ord.push_u64(34, 2);
+    ord.push_str(49, "STRAT-POD-1");
+    ord.push_str(56, "FINGATE");
+    ord.push_str(11, "ORD-ALPHA-1");
+    ord.push_str(55, "BTC-USDT");
+    ord.push_str(54, "1");
+    ord.push_u64(38, 5);
+    ord.push_u64(44, 95050);
+    ord.push_str(50, "strat-pod-1");
+    client.write_all(&ord.finish_soh_bytes(false, false)).await.unwrap();
+
+    let n = client.read(&mut buf).await.unwrap();
+    let frames = defrag.feed(&buf[..n]);
+    assert_eq!(frames.len(), 1);
+    let v_fill = FixWireView::parse_and_validate(&frames[0]).unwrap();
+    assert_eq!(v_fill.msg_type(), Some("8"));
+    assert_eq!(v_fill.get_str(11), Some("ORD-ALPHA-1"));
+    assert_eq!(v_fill.get_str(150), Some("2")); // Fill
+    assert_eq!(v_fill.get_str(39), Some("2"));  // Filled
+    assert_eq!(v_fill.get_u64(32), Some(5));    // LastQty
+    assert_eq!(v_fill.get_u64(151), Some(0));   // LeavesQty
+
+    // 3. Send NewOrderSingle (35=D) - Violating Max Quantity (>1000)
+    let mut ord_rej = FixFrameBuilder::new();
+    ord_rej.push_str(35, "D");
+    ord_rej.push_u64(34, 3);
+    ord_rej.push_str(49, "STRAT-POD-1");
+    ord_rej.push_str(56, "FINGATE");
+    ord_rej.push_str(11, "ORD-FAT-FINGER");
+    ord_rej.push_str(55, "BTC-USDT");
+    ord_rej.push_str(54, "1");
+    ord_rej.push_u64(38, 99999); // Exceeds 1000
+    ord_rej.push_u64(44, 95050);
+    ord_rej.push_str(50, "strat-pod-1");
+    client.write_all(&ord_rej.finish_soh_bytes(false, false)).await.unwrap();
+
+    let n = client.read(&mut buf).await.unwrap();
+    let frames = defrag.feed(&buf[..n]);
+    assert_eq!(frames.len(), 1);
+    let v_rej = FixWireView::parse_and_validate(&frames[0]).unwrap();
+    assert_eq!(v_rej.msg_type(), Some("8"));
+    assert_eq!(v_rej.get_str(11), Some("ORD-FAT-FINGER"));
+    assert_eq!(v_rej.get_str(150), Some("8")); // Rejected
+    assert_eq!(v_rej.get_str(39), Some("8"));  // Rejected
+
+    // Clean up
+    drop(client);
+    server_task.abort();
+}
