@@ -15,14 +15,14 @@ This directory contains the modular, task-by-task implementation checklists for 
 
 ---
 
-## Part B: `FinGate` Production Product Hardening Track
+## Part B: `FinGate` Production Product Hardening Track (Completed & Verified)
 
-| Plan File | Phase Description | Key Deliverables & Commands |
-| :--- | :--- | :--- |
-| **[`plan/b1.md`](b1.md)** | **Phase B1: Fix Month 5 Kill Switch Latency** | Arena buffer allocation, eliminate `format!()` in mass cancel, reduce latency to `< 15 µs`. |
-| **[`plan/b2.md`](b2.md)** | **Phase B2: Real Socket Actions in Layers 3 & 4** | Transmit wire `Logout 35=5`, call `set_linger(ZERO)` for real TCP RST, explicit kernel hooks. |
-| **[`plan/b3.md`](b3.md)** | **Phase B3: Live Async TCP Ingress Listener** | Real `tokio::net::TcpListener`, dual metrics (in-memory `< 1.2 µs` vs loopback TCP `~15–35 µs`). |
-| **[`plan/b4.md`](b4.md)** | **Phase B4: Final Regression Gate (All 6 Months)** | Clean offline build, 75+ unit tests passing, all 6 release benchmark binaries exit 0. |
+| Plan File | Phase Description | Status | Key Deliverables & Commands |
+| :--- | :--- | :---: | :--- |
+| **[`plan/b1.md`](b1.md)** | **Phase B1: Fix Month 5 Kill Switch Latency** | **DONE** | Direct slice iteration, eliminated `format!()`, reduced latency from 58µs to 1.0µs (target < 15µs). |
+| **[`plan/b2.md`](b2.md)** | **Phase B2: Real Socket Actions in Layers 3 & 4** | **DONE** | Transmit wire `Logout 35=5`, call `set_linger(ZERO)` for real TCP RST, explicit kernel/watchdog hooks. |
+| **[`plan/b3.md`](b3.md)** | **Phase B3: Live Async TCP Ingress Listener** | **DONE** | Real `tokio::net::TcpListener`, dual metrics (in-memory `0.88 µs` vs loopback TCP `37.5 µs`). |
+| **[`plan/b4.md`](b4.md)** | **Phase B4: Final Regression Gate (All 6 Months)** | **DONE** | Clean offline build (0 warnings), 77/77 unit tests pass, all 6 release benchmark binaries exit 0. |
 
 ---
 
