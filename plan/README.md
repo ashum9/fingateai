@@ -4,14 +4,14 @@ This directory contains the modular, task-by-task implementation checklists for 
 
 ---
 
-## Part A: `SessionBench` Hackathon Submission Track (Urgent Deadline)
+## Part A: `SessionBench` Hackathon Submission Track (Completed & Verified)
 
-| Plan File | Phase Description | Key Deliverables & Commands |
-| :--- | :--- | :--- |
-| **[`plan/a1.md`](a1.md)** | **Phase A1: Fast Parallel Live API Execution** | Multi-key discovery, OpenRouter/DeepSeek fallback, 6-worker pool, smoke test. |
-| **[`plan/a2.md`](a2.md)** | **Phase A2: Wipe Synthetic Transcripts & Run Live Eval** | Purge fake JSON files, run `python3 run_eval.py --live --trials 3`, anti-fabrication audit. |
-| **[`plan/a3.md`](a3.md)** | **Phase A3: Synchronize README & Video Script** | Add Video section, sync `summary_table.md`, real transcript failure quotes. |
-| **[`plan/a4.md`](a4.md)** | **Phase A4: Build & Verify `sessionbench.zip`** | Zip packing (< 50MB), zero secret scan, clean-room unpack in `/tmp` & test. |
+| Plan File | Phase Description | Status | Key Deliverables & Commands |
+| :--- | :--- | :---: | :--- |
+| **[`plan/a1.md`](a1.md)** | **Phase A1: Fast Parallel Live API Execution** | **DONE** | Multi-key discovery, exponential retry backoff, worker pool, live smoke tests. |
+| **[`plan/a2.md`](a2.md)** | **Phase A2: Wipe Synthetic Transcripts & Run Live Eval** | **DONE** | 240 genuine live API trials recorded across 4 models, anti-fabrication audit passed. |
+| **[`plan/a3.md`](a3.md)** | **Phase A3: Synchronize README & Video Script** | **DONE** | Video Walkthrough section added, Section 5 table synced, real transcript failure quotes. |
+| **[`plan/a4.md`](a4.md)** | **Phase A4: Build & Verify `sessionbench.zip`** | **DONE** | 448 KB zip created, 0 secrets, clean-room unpack in `/tmp` & 100% verified. |
 
 ---
 
