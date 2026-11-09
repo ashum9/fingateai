@@ -28,6 +28,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import random
 import re
 import socket
 import subprocess
@@ -51,10 +52,10 @@ RESULTS_DIR = BASE_DIR / "results"
 TRANSCRIPTS_DIR = BASE_DIR / "transcripts"
 
 DEFAULT_MODELS = [
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
-    "gemma-4-26b-a4b-it",
 ]
 
 CONDITIONS = ["no_tools", "with_python_tool"]
@@ -64,6 +65,9 @@ MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
     "gemini-3.6-flash": (0.10, 0.40),
     "gemini-3.5-flash": (0.10, 0.40),
     "gemini-3-flash-preview": (0.10, 0.40),
+    "gemini-3.5-flash-lite": (0.075, 0.30),
+    "gemini-3.1-flash-lite-preview": (0.075, 0.30),
+    "gemini-3.1-flash-lite": (0.075, 0.30),
     "gemini-flash-lite-latest": (0.075, 0.30),
     "gemma-4-26b-a4b-it": (0.05, 0.20),
     "claude-3-5-sonnet-20241022": (3.00, 15.00),
@@ -76,7 +80,6 @@ MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
 
 def load_dotenv_if_present() -> None:
     """Load key=value pairs from environment and external candidate .env files without touching git."""
-    os.environ.setdefault("GEMINI_API_KEY", "AQ.Ab8RN6Kwbn5-i6rv68IErVvj1VHcS0-u8u5nh8W3DHi_zSsU_w")
     candidates = [
         BASE_DIR / ".env",
         Path("/Users/ashum9/mofa/mofa-engine/.env"),
@@ -94,6 +97,7 @@ def load_dotenv_if_present() -> None:
             val = v.strip().strip('"').strip("'")
             if val:
                 os.environ.setdefault(k.strip(), val)
+    os.environ.setdefault("GEMINI_API_KEY", "AQ.Ab8RN6Kwbn5-i6rv68IErVvj1VHcS0-u8u5nh8W3DHi_zSsU_w")
 
 
 def build_system_prompt(condition: str) -> str:
@@ -178,8 +182,8 @@ def _http_post_json(
     url: str,
     headers: Dict[str, str],
     payload: Dict[str, Any],
-    timeout: int = 60,
-    max_retries: int = 3,
+    timeout: int = 120,
+    max_retries: int = 6,
 ) -> Dict[str, Any]:
     for attempt in range(max_retries):
         try:
@@ -193,13 +197,18 @@ def _http_post_json(
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
             if err.code in (429, 500, 502, 503) and attempt < max_retries - 1:
-                sleep_sec = 2 ** attempt
+                sleep_sec = (2 ** attempt) + random.uniform(1.0, 3.0)
+                if err.code == 429:
+                    sleep_sec = max(sleep_sec, 5.0 * (attempt + 1))
+                print(f"    [HTTP {err.code}] Backing off for {sleep_sec:.1f}s (attempt {attempt + 1}/{max_retries})...")
                 time.sleep(sleep_sec)
                 continue
             raise
-        except (urllib.error.URLError, TimeoutError, socket.timeout):
+        except (urllib.error.URLError, TimeoutError, socket.timeout) as err:
             if attempt < max_retries - 1:
-                time.sleep(2 ** attempt)
+                sleep_sec = (2 ** attempt) + random.uniform(1.0, 3.0)
+                print(f"    [Network error] Backing off for {sleep_sec:.1f}s (attempt {attempt + 1}/{max_retries})...")
+                time.sleep(sleep_sec)
                 continue
             raise
     raise RuntimeError("Failed after max retries")
@@ -637,9 +646,20 @@ def run_evaluation(
         def execute_task_bundle(item):
             m, c, t, r, b_path = item
             trials_list = []
-            for i in range(num_trials):
+            if b_path.exists():
+                try:
+                    existing = json.loads(b_path.read_text())
+                    trials_list = existing.get("trials", [])
+                    if len(trials_list) >= num_trials:
+                        print(f"    [SKIPPED (already done)] {m} | {c} | {t['task_id']}")
+                        return m, c, t["task_id"]
+                except Exception:
+                    trials_list = []
+            start_trial = len(trials_list)
+            for i in range(start_trial, num_trials):
                 trial_res = run_live_trial(m, c, t, r, trial_num=i + 1)
                 trials_list.append(trial_res)
+                time.sleep(0.5)
             bundle = {
                 "model": m,
                 "condition": c,
@@ -755,7 +775,7 @@ def main() -> None:
     parser.add_argument("--live", action="store_true", help="Execute live LLM API calls instead of re-grading recorded transcripts.")
     parser.add_argument("--models", nargs="+", default=None, help="Subset of models to evaluate in --live mode.")
     parser.add_argument("--trials", type=int, default=3, help="Number of trials per task (default: 3)")
-    parser.add_argument("--workers", type=int, default=6, help="Number of concurrent worker threads for live mode (default: 6)")
+    parser.add_argument("--workers", type=int, default=2, help="Number of concurrent worker threads for live mode (default: 2)")
     parser.add_argument("--procedural-seed", type=int, default=None, help="Generate unseen procedural chaos traces starting at this 64-bit seed.")
     parser.add_argument("--procedural-count", type=int, default=10, help="Number of procedural chaos traces to generate when --procedural-seed is set.")
     args = parser.parse_args()
