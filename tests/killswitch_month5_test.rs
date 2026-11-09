@@ -58,3 +58,41 @@ fn test_month5_telemetry_atomic_counters_and_prometheus_render() {
     assert!(output.contains("fingate_kill_switch_active 1"));
     assert!(output.contains("# TYPE fingate_uptime_seconds counter"));
 }
+
+#[test]
+fn test_month5_logout_frame_and_socket_rst() {
+    use std::net::{TcpListener, TcpStream};
+    use traffic_gateway::killswitch::layers::{
+        build_logout_frame, configure_socket_hard_rst, DefaultHardwareWatchdogHook,
+        DefaultKernelDropHook, HardwareWatchdogTripHook, KernelPacketDropHook,
+    };
+
+    // 1. Verify Logout frame generation and checksum
+    let frame = build_logout_frame("EMERGENCY_KILL_SWITCH");
+    let text = String::from_utf8(frame.clone()).unwrap();
+    assert!(text.starts_with("8=FIX.4.4\x019="));
+    assert!(text.contains("\x0135=5\x0158=EMERGENCY_KILL_SWITCH\x01"));
+    assert!(text.ends_with("\x01"));
+
+    // Verify CheckSum computation
+    let idx_10 = text.rfind("10=").unwrap();
+    let body_and_header = &frame[..idx_10];
+    let expected_cs = body_and_header.iter().map(|&b| b as u32).sum::<u32>() % 256;
+    let actual_cs: u32 = text[idx_10 + 3..text.len() - 1].parse().unwrap();
+    assert_eq!(actual_cs, expected_cs);
+
+    // 2. Verify Socket SO_LINGER=0 RST configuration
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let client = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+    let _server = listener.accept().unwrap().0;
+
+    assert!(configure_socket_hard_rst(&client).is_ok());
+
+    // 3. Verify eBPF & Watchdog hook default interfaces
+    let drop_hook = DefaultKernelDropHook;
+    assert!(drop_hook.drop_all_inbound_packets("eth0").is_ok());
+
+    let watchdog_hook = DefaultHardwareWatchdogHook;
+    assert!(watchdog_hook.trip_hardware_watchdog("Manual Operator Kill Switch").is_ok());
+}

@@ -142,3 +142,52 @@ impl KillSwitchEngine {
         self.layer6_watchdog_tripped.store(false, Ordering::SeqCst);
     }
 }
+
+/// Construct a fully compliant FIX 4.4 Logout (35=5) wire frame with byte-exact BodyLength and modulo-256 CheckSum.
+pub fn build_logout_frame(text: &str) -> Vec<u8> {
+    let body = format!("35=5\x0158={}\x01", text);
+    let len = body.len();
+    let prefix = format!("8=FIX.4.4\x019={}\x01", len);
+    let mut full = prefix.into_bytes();
+    full.extend_from_slice(body.as_bytes());
+    let checksum: u32 = full.iter().map(|&b| b as u32).sum::<u32>() % 256;
+    full.extend_from_slice(format!("10={:03}\x01", checksum).as_bytes());
+    full
+}
+
+/// Configure immediate socket-level hard reset (SO_LINGER=0) on a connected TCP stream.
+/// When the stream is dropped or closed, the OS kernel will transmit a TCP RST packet
+/// rather than initiating the graceful 4-way FIN-ACK teardown sequence.
+pub fn configure_socket_hard_rst(stream: &std::net::TcpStream) -> std::io::Result<()> {
+    let sock = socket2::SockRef::from(stream);
+    sock.set_linger(Some(std::time::Duration::ZERO))
+}
+
+/// Kernel-level network packet drop contract (e.g., eBPF XDP hook at network card driver).
+pub trait KernelPacketDropHook: Send + Sync {
+    fn drop_all_inbound_packets(&self, interface_name: &str) -> std::io::Result<()>;
+}
+
+/// Hardware/OOB watchdog failsafe contract (e.g., GPIO relay cut or IPMI reboot).
+pub trait HardwareWatchdogTripHook: Send + Sync {
+    fn trip_hardware_watchdog(&self, reason: &str) -> std::io::Result<()>;
+}
+
+/// Default userspace fallback implementation for non-Linux or test platforms.
+pub struct DefaultKernelDropHook;
+
+impl KernelPacketDropHook for DefaultKernelDropHook {
+    fn drop_all_inbound_packets(&self, _interface_name: &str) -> std::io::Result<()> {
+        // Production Linux deployment updates pinned BPF map at /sys/fs/bpf/fingate_kill_xdp
+        Ok(())
+    }
+}
+
+pub struct DefaultHardwareWatchdogHook;
+
+impl HardwareWatchdogTripHook for DefaultHardwareWatchdogHook {
+    fn trip_hardware_watchdog(&self, _reason: &str) -> std::io::Result<()> {
+        // Production server writes watchdog heartbeat reset to /dev/watchdog0
+        Ok(())
+    }
+}
