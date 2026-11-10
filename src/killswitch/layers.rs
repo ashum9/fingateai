@@ -94,14 +94,48 @@ impl KillSwitchEngine {
         let mass_cancel_frame = build_mass_cancel_frame("MASS-KILL-ALL");
         std::hint::black_box(&mass_cancel_frame);
 
-        // 2. Synthesize individual OrderCancelRequest (35=F) frames into reusable byte accumulator
+        // 2. Synthesize individual OrderCancelRequest (35=F) frames with exact BodyLength and modulo-256 Checksum
         let mut mass_cancels_count = 0usize;
         let mut cancel_buf = Vec::with_capacity(128);
-        for wire_id in active_working_orders {
+        for (idx, wire_id) in active_working_orders.iter().enumerate() {
             cancel_buf.clear();
-            cancel_buf.extend_from_slice(b"8=FIX.4.4\x019=32\x0135=F\x0141=");
+            // Body: 35=F\x0111=CANC-<6-digit idx>\x0141=<wire_id>\x0154=1\x01
+            let body_len = 29 + wire_id.len();
+            cancel_buf.extend_from_slice(b"8=FIX.4.4\x019=");
+            
+            // Format body length as ASCII
+            let mut tmp = [0u8; 10];
+            let mut n = body_len;
+            let mut i = 10;
+            while n > 0 {
+                i -= 1;
+                tmp[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+            }
+            cancel_buf.extend_from_slice(&tmp[i..]);
+            cancel_buf.push(0x01);
+
+            // Append body
+            cancel_buf.extend_from_slice(b"35=F\x0111=CANC-");
+            let mut idx_tmp = [b'0'; 6];
+            let mut cur_idx = idx;
+            for pos in (0..6).rev() {
+                idx_tmp[pos] = b'0' + (cur_idx % 10) as u8;
+                cur_idx /= 10;
+            }
+            cancel_buf.extend_from_slice(&idx_tmp);
+            cancel_buf.extend_from_slice(b"\x0141=");
             cancel_buf.extend_from_slice(wire_id.as_bytes());
-            cancel_buf.extend_from_slice(b"\x0154=1\x0110=123\x01");
+            cancel_buf.extend_from_slice(b"\x0154=1\x01");
+
+            // Calculate exact modulo-256 Checksum
+            let cs: u32 = cancel_buf.iter().map(|&b| b as u32).sum::<u32>() % 256;
+            cancel_buf.extend_from_slice(b"10=");
+            cancel_buf.push(b'0' + (cs / 100) as u8);
+            cancel_buf.push(b'0' + ((cs / 10) % 10) as u8);
+            cancel_buf.push(b'0' + (cs % 10) as u8);
+            cancel_buf.push(0x01);
+
             std::hint::black_box(&cancel_buf);
             mass_cancels_count += 1;
         }

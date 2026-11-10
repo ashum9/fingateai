@@ -251,8 +251,10 @@ async fn test_load_scale() {
 
     let mut handles = Vec::new();
     let num_clients = 100;
+    let success_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     for i in 0..num_clients {
+        let sc = success_count.clone();
         let handle = tokio::spawn(async move {
             let res = tokio::time::timeout(tokio::time::Duration::from_secs(3), async {
                 let mut client = match TcpStream::connect(format!("127.0.0.1:{}", g_port)).await {
@@ -275,6 +277,7 @@ async fn test_load_scale() {
                 if let Ok(n) = client.read(&mut buf).await {
                     if n > 0 {
                         assert_eq!(String::from_utf8_lossy(&buf[..n]), payload);
+                        sc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
             }).await;
@@ -286,6 +289,12 @@ async fn test_load_scale() {
     for handle in handles {
         let _ = handle.await;
     }
+
+    assert_eq!(
+        success_count.load(std::sync::atomic::Ordering::SeqCst),
+        num_clients,
+        "Every single one of the 100 client connections must be served and echoed successfully"
+    );
 }
 
 #[tokio::test]

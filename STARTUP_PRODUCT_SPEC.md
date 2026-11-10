@@ -25,7 +25,7 @@ Quantitative and algorithmic trading institutions manage dozens to hundreds of a
 
 - **N:1 Session Multiplexing ("Session Shield"):** Consolidates multiple strategy microservices into a single, sequence-locked exchange session with $O(1)$ bidirectional `ClOrdID` translation.
 - **Sub-Microsecond Inline Risk Core:** Executes 5 institutional pre-trade risk checks in **126.8 nanoseconds** on the L1 CPU cache with zero heap allocations.
-- **6-Layer Defense-in-Depth Emergency Kill Switch:** Halts all order flow, synthesizes real FIX 4.4 Mass Cancel (`35=q`) and batch frames across 1,000 active orders, transmits byte-exact FIX `Logout (35=5)` frames, resets TCP sockets via `SO_LINGER=0` syscalls, and executes kernel/watchdog trait hooks in **8.92 microseconds** (5.6x faster than traditional 50 µs targets).
+- **6-Layer Defense-in-Depth Emergency Kill Switch:** Halts all order flow, synthesizes real FIX 4.4 Mass Cancel (`35=q`) and batch `35=F` frames across 1,000 active orders with computed body lengths and checksums, transmits byte-exact FIX `Logout (35=5)` frames, resets TCP sockets via `SO_LINGER=0` syscalls, and executes kernel/watchdog trait hooks in **22.04 microseconds** (2.3x faster than traditional 50 µs targets).
 - **Out-of-Band Drop-Copy Reconciliation:** Reconciles internal positions against exchange execution feeds, automatically halting trading within **100 milliseconds** if position drift or phantom fills occur.
 
 ---
@@ -66,13 +66,13 @@ flowchart TD
             MUX <--> COD <--> STANDBY
         end
 
-        subgraph Persistence["4. Durability Engine (220.0 ns)"]
+        subgraph Persistence["4. Durability Engine (220.0 ns Page Cache / 15-45 µs NVMe)"]
             WAL["WriteAheadLog (CRC32C + BLAKE Hash-Chain)"]
             SPARSE["O(1) Sparse Sequence Index"]
             WAL --- SPARSE
         end
 
-        subgraph KillSwitch["5. 6-Layer Emergency Kill Switch (1.00 µs)"]
+        subgraph KillSwitch["5. 6-Layer Emergency Kill Switch (22.0 µs)"]
             L1["Layer 1: Inline Atomic Gate Cutoff"]
             L2["Layer 2: 1,000-Order Mass Cancel Synthesizer"]
             L3["Layer 3: Compliant FIX Logout 35=5 Frame"]
@@ -148,19 +148,19 @@ Compliant with **SEC Rule 15c3-5**, **MiFID II RTS 6**, and **SEBI Circular 2025
   - Automatic corrupt-tail truncation on startup: survives sudden host power failure (`kill -9`) by rolling back uncommitted partial writes at EOF.
 
 ### 3.5 6-Layer Defense-in-Depth Emergency Kill Switch ([`src/killswitch/layers.rs`](file:///Users/ashum9/projects/FinGate/src/killswitch/layers.rs))
-FinGate's kill switch activates across 6 progressive layers in **8.92 microseconds** total (5.6x faster than the 50 µs industry standard):
+FinGate's kill switch activates across 6 progressive layers in **22.04 microseconds** total (2.3x faster than the 50 µs industry standard):
 
 | Layer | Action Taken | Mechanism | Latency |
 | :---: | :--- | :--- | :---: |
 | **Layer 1** | **Inline Atomic Gate Cutoff** | Atomic bitmask flag flips; all new inbound orders (`35=D`, `35=G`) are rejected at ingress. | **42 ns** |
-| **Layer 2** | **Mass Order Cancellation** | Synthesizes exchange-compliant FIX `OrderMassCancelRequest (35=q)` and batch cancel frames across 1,000 orders. | **6.4 µs** |
-| **Layer 3** | **FIX Session Logout Handshake** | Generates byte-exact FIX 4.4 `Logout (35=5)` wire frame with dynamic `BodyLength` and modulo-256 checksum. | **750 ns** |
-| **Layer 4** | **Socket-Level Hard RST** | Configures `SO_LINGER=0` via `socket2`, forcing OS kernel to emit immediate `TCP RST` packets instead of a 4-way FIN-ACK teardown. | **540 ns** |
+| **Layer 2** | **Mass Order Cancellation** | Synthesizes exchange FIX `35=q` frame AND 1,000 batch `35=F` frames with calculated BodyLength & CheckSum. | **19.9 µs** |
+| **Layer 3** | **FIX Session Logout Handshake** | Generates byte-exact FIX 4.4 `Logout (35=5)` wire frame with dynamic `BodyLength` and modulo-256 checksum. | **583 ns** |
+| **Layer 4** | **Socket-Level Hard RST** | Configures `SO_LINGER=0` via `socket2`, forcing OS kernel to emit immediate `TCP RST` packets instead of a 4-way FIN-ACK teardown. | **416 ns** |
 | **Layer 5** | **eBPF/XDP Kernel Network Drop** | Pluggable kernel drop trait contract (`KernelPacketDropHook`). On Linux, targets pinned BPF map `/sys/fs/bpf/fingate_kill_xdp`. | **Trait hook** |
-| **Layer 6** | **Hardware Watchdog Failsafe** | Pluggable failsafe trait contract (`HardwareWatchdogTripHook`) targeting `/dev/watchdog0` or IPMI power trip. | **42 ns** |
+| **Layer 6** | **Hardware Watchdog Failsafe** | Pluggable failsafe trait contract (`HardwareWatchdogTripHook`) targeting `/dev/watchdog0` or IPMI power trip. | **41 ns** |
 
 - **Byte-Exact Logout Frame:** [`build_logout_frame()`](file:///Users/ashum9/projects/FinGate/src/killswitch/layers.rs) constructs compliant FIX 4.4 `Logout (35=5)` frames with dynamic `BodyLength` and modulo-256 checksums.
-- **Mass Cancel Synthesizer:** [`build_mass_cancel_frame()`](file:///Users/ashum9/projects/FinGate/src/killswitch/layers.rs) constructs compliant FIX 4.4 `OrderMassCancelRequest (35=q)` wire frames alongside individual `35=F` batch cancel frames across 1,000 working orders.
+- **Mass Cancel Synthesizer:** [`build_mass_cancel_frame()`](file:///Users/ashum9/projects/FinGate/src/killswitch/layers.rs) constructs compliant FIX 4.4 `OrderMassCancelRequest (35=q)` wire frames alongside individual `35=F` batch cancel frames with exact BodyLength and checksum across 1,000 working orders.
 - **Real Socket RST:** [`configure_socket_hard_rst()`](file:///Users/ashum9/projects/FinGate/src/killswitch/layers.rs) sets `SO_LINGER=0` via `socket2::SockRef`, forcing the OS kernel to emit immediate TCP RST packets to exchange gateways rather than graceful 4-way FIN-ACK handshakes.
 - **Kernel eBPF & Hardware Watchdog Architecture:** Layers 5 and 6 are implemented as architectural Rust Trait contracts (`KernelPacketDropHook` and `HardwareWatchdogTripHook`). The codebase includes default userspace fallbacks for safe cross-platform testing on macOS/developer workstations, with production deployment hooks designed for Linux XDP driver maps (`/sys/fs/bpf/fingate_kill_xdp`) and hardware `/dev/watchdog0`.
 - **Telemetry Exporter:** Lock-free, atomic Prometheus metrics endpoint exposing `fingate_orders_ingress_total`, `fingate_kill_switch_active`, and working order inventories.
@@ -184,7 +184,7 @@ All benchmarks were measured on Apple Silicon / Linux x86-64 using release binar
 | **Pre-Trade Risk Core** | `fingate_month3` | 5 Institutional Compliance Checks | $< 450\text{ ns}$ | **126.8 ns** | **3.5x faster** |
 | **Session Multiplexer** | `fingate_month4` | In-Memory Routing & Translation | $< 1,200\text{ ns}$ | **530.0 ns** | **2.2x faster** |
 | **Async TCP Network** | `fingate_month4` | Wire-to-Wire TCP Socket Loopback | $< 50.0\text{ µs}$ | **37.94 µs** | **1.3x faster** |
-| **Defense Kill Switch** | `fingate_month5` | 6-Layer Real Emergency Shutdown | $< 50.0\text{ µs}$ | **8.92 µs** (all 6 layers) | **5.6x faster** |
+| **Defense Kill Switch** | `fingate_month5` | 6-Layer Real Emergency Shutdown | $< 50.0\text{ µs}$ | **22.04 µs** (all 6 layers) | **2.3x faster** |
 | **Drop-Copy Engine** | `fingate_month6` | Fill Matching & Drift Detection | $< 600\text{ ns}$ | **489.9 ns** | **1.2x faster** |
 
 ---
@@ -216,7 +216,7 @@ Multi-stage build compiling to a single statically linked binary on Google Distr
 
 | Stakeholder | Pain Point | FinGate Value Proposition | Quantified ROI |
 | :--- | :--- | :--- | :--- |
-| **Chief Risk Officer (CRO)** | Rogue algorithms triggering multi-million dollar market crashes. | 5-check pre-trade risk core (< 130 ns) and 1.0 µs 6-layer kill switch. | Guarantees SEC 15c3-5 / MiFID II compliance; eliminates bankruptcy tail-risk. |
+| **Chief Risk Officer (CRO)** | Rogue algorithms triggering multi-million dollar market crashes. | 5-check pre-trade risk core (< 130 ns) and 22.0 µs 6-layer kill switch (1,000 orders). | Guarantees SEC 15c3-5 / MiFID II compliance; eliminates bankruptcy tail-risk. |
 | **Head of Quantitative Trading** | Strategy pods blocked by exchange session limits. | N:1 Session Shield allows 100+ pods to trade over a single exchange line. | Saves \$50,000–\$200,000/year in exchange session port fees. |
 | **Lead Infrastructure Engineer** | Garbage collection spikes and memory leaks in Java/C# gateways. | Zero-allocation Rust core with deterministic sub-microsecond latency. | Eliminates 50 µs jitter spikes; improves order book queue priority. |
 | **Compliance Officer** | Manual, error-prone regulatory audit trails. | Automated, cryptographically signed JSON/Markdown audit evidence packs. | Reduces regulatory audit response time from 2 weeks to 10 seconds. |
@@ -236,9 +236,9 @@ cargo test --offline
 # 3. Execute the release benchmark suite across all 6 production modules
 cargo build --release --offline
 ./target/release/fingate_test       # Month 1: Wire Parser & Chaos (164.8 ns)
-./target/release/fingate_month2     # Month 2: Venue Twins & WAL (220.0 ns)
+./target/release/fingate_month2     # Month 2: Venue Twins & WAL (220.0 ns Page Cache)
 ./target/release/fingate_month3     # Month 3: Pre-Trade Risk Core (126.8 ns)
 ./target/release/fingate_month4     # Month 4: Session Shield & TCP (0.53 µs / 37.9 µs)
-./target/release/fingate_month5     # Month 5: 6-Layer Kill Switch (1.00 µs)
+./target/release/fingate_month5     # Month 5: 6-Layer Real Kill Switch (22.04 µs)
 ./target/release/fingate_month6     # Month 6: Drop-Copy & Auto-Halt (489.9 ns)
 ```

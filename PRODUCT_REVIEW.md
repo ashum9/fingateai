@@ -16,7 +16,7 @@ Global financial markets route trillions of dollars daily over the **Financial I
 
 This project delivers a dual-pillar, production-engineered platform:
 
-1. **FinGate (`traffic_gateway`)**: An ultra-low-latency, zero-allocation **Layer-4 Ingress Gateway, Multi-Pod Session Multiplexer, and Regulatory Risk Shield** written in Modern Systems Rust. FinGate multiplexes $N$ internal strategy microservices through a single sequence-locked exchange session, executing 5 institutional pre-trade risk checks in **126.8 ns**, logging to a crash-safe WAL in **220.0 ns**, handling async TCP loopback traffic in **37.5 µs**, triggering a 6-layer defense-in-depth kill switch in **1.00 µs**, and auto-halting trading on out-of-band position drift in **under 100 ms**.
+1. **FinGate (`traffic_gateway`)**: An ultra-low-latency, zero-allocation **Layer-4 Ingress Gateway, Multi-Pod Session Multiplexer, and Regulatory Risk Shield** written in Modern Systems Rust. FinGate multiplexes $N$ internal strategy microservices through a single sequence-locked exchange session, executing 5 institutional pre-trade risk checks in **126.8 ns**, logging to a crash-safe WAL in **220.0 ns (Page Cache)** / **15–45 µs (NVMe Sync)**, handling async TCP loopback traffic in **37.5 µs**, triggering a 6-layer defense-in-depth kill switch in **22.04 µs** (generating 1,000 orders with calculated checksums), and auto-halting trading on out-of-band position drift in **under 100 ms**.
 2. **SessionBench**: The industry's first **adversarial, deterministic AI evaluation benchmark** designed to test whether frontier Large Language Models (LLMs) can safely supervise, debug, and heal stateful financial wire protocol recovery state machines. Graded by a reference oracle verified against **80 systematically corrupted mutations (100% rejection rate)** across **240 live API trials**, SessionBench proves the existence of an **"Autoregressive Sequence Blindspot"** in lightweight LLMs ($0.0\%$ pass rate) while establishing baseline metrics for frontier reasoning models ($50.0\%$ pass, $84.8\%$ partial credit).
 
 ---
@@ -57,13 +57,13 @@ flowchart TD
             ROUTER <--> COD <--> HA
         end
 
-        subgraph Durability["4. Crash-Safe WAL (220.0 ns)"]
+        subgraph Durability["4. Crash-Safe WAL (220.0 ns Page Cache / 15-45 µs NVMe)"]
             WAL["WriteAheadLog (CRC32C + Hash-Chain)"]
             SPARSE["O(1) In-Memory Sparse Resend Index"]
             WAL --- SPARSE
         end
 
-        subgraph Defense["5. 6-Layer Emergency Kill Switch (1.00 µs)"]
+        subgraph Defense["5. 6-Layer Emergency Kill Switch (22.04 µs)"]
             L1["L1: Atomic Gate Cutoff"]
             L2["L2: 1,000-Order Mass Cancel"]
             L3["L3: FIX Logout 35=5 Frame"]
@@ -127,7 +127,8 @@ FinGate is built from the ground up according to a strict 6-month production roa
   - Cryptographic 16-byte BLAKE-style hash-chaining ($H_i = \text{hash}(H_{i-1}, \text{payload}_i, \text{seq}_i)$).
   - Sparse in-memory BTreeMap index for $O(1)$ resend range lookups (`ResendRequest 35=2`).
   - Automatic corrupt-tail truncation at EOF upon sudden crash (`kill -9`).
-- **Performance:** **220.0 ns** mean append latency (2.52M records/sec, target `< 1.8 µs`).
+  - Configurable synchronization modes: `SyncMode::None` (in-memory & OS page cache append) vs `SyncMode::Fsync` / `SyncMode::DataSync` (NVMe physical media persistence).
+- **Performance:** **220.0 ns** append latency in Page Cache (`SyncMode::None`, 2.52M records/sec, target `< 1.8 µs`); 15–45 µs when committing physical NVMe `fsync`.
 
 ### Month 3: Pre-Trade Risk Core & Regulatory Compliance
 - **Regulatory Rule Standards:** Compliant with **SEC Rule 15c3-5** (Market Access), **MiFID II RTS 6** (algorithmic trading risk controls), and **SEBI Circular 2025/132**.
@@ -157,17 +158,19 @@ When market anomalies, exchange halts, or risk breaches occur, FinGate executes 
 ```
 +-----------------------------------------------------------------------------+
 | Layer 1: Inline Gate Atomic Cutoff           (42 ns)   Reject all new orders|
-| Layer 2: Mass Cancel Synthesizer             (500 ns)  Cancel 1,000 orders  |
-| Layer 3: FIX Logout Handshake (35=5)         (42 ns)   Byte-exact wire frame|
-| Layer 4: Socket-Level Hard RST (SO_LINGER=0) (0 ns)    Immediate TCP RST pkt|
-| Layer 5: eBPF/XDP Kernel Network Drop        (42 ns)   Driver-level discard |
-| Layer 6: Out-of-Band Hardware Watchdog Trip  (42 ns)   Relay / IPMI power   |
+| Layer 2: Mass Cancel Synthesizer             (19.9 µs) Cancel 1,000 orders  |
+| Layer 3: FIX Logout Handshake (35=5)         (583 ns)  Byte-exact wire frame|
+| Layer 4: Socket-Level Hard RST (SO_LINGER=0) (416 ns)  Immediate TCP RST pkt|
+| Layer 5: eBPF/XDP Kernel Network Drop        (0 ns)    Driver-level discard |
+| Layer 6: Out-of-Band Hardware Watchdog Trip  (41 ns)   Relay / IPMI power   |
 +-----------------------------------------------------------------------------+
-Total Kill Switch Latency: 1.00 µs (58x faster than target < 50 µs)
+Total Kill Switch Latency: 22.04 µs (2.3x faster than target < 50 µs)
 ```
 
 - **Byte-Exact Logout Frame:** [`build_logout_frame()`](src/killswitch/layers.rs) constructs compliant FIX 4.4 `Logout (35=5)` frames with dynamic `BodyLength` and modulo-256 checksums.
+- **Mass Cancel Synthesizer:** [`build_mass_cancel_frame()`](src/killswitch/layers.rs) constructs compliant FIX 4.4 `OrderMassCancelRequest (35=q)` wire frames alongside individual `35=F` batch cancel frames with exact BodyLength and calculated modulo-256 CheckSum across 1,000 working orders.
 - **Real Socket RST:** [`configure_socket_hard_rst()`](src/killswitch/layers.rs) sets `SO_LINGER=0` via `socket2::SockRef`, forcing the OS kernel to emit immediate TCP RST packets to exchange gateways rather than graceful 4-way FIN-ACK handshakes.
+- **Kernel/Hardware Hooks:** Extensible Rust traits (`KernelPacketDropHook` and `HardwareWatchdogTripHook`) ready for production eBPF/XDP and IPMI/PDU integration, executing safely with userspace test fallbacks.
 - **Telemetry Exporter:** Lock-free, atomic Prometheus metrics endpoint exposing `fingate_orders_ingress_total`, `fingate_kill_switch_active`, and working order inventories.
 
 ### Month 6: Drop-Copy Reconciliation, 100ms Drift Auto-Halt & Control Plane
@@ -256,11 +259,11 @@ cargo test --offline
 | Binary | Benchmark Name | Target Latency | Measured Result | Status |
 | :--- | :--- | :---: | :---: | :---: |
 | `fingate_test` | Zero-Copy Wire Parser (100,000 frames) | $< 350\text{ ns}$ | **164.8 ns** | **PASS** |
-| `fingate_month2` | WAL CRC32C Append (100,000 records) | $< 1,800\text{ ns}$ | **220.0 ns** | **PASS** |
+| `fingate_month2` | WAL CRC32C Append (Page Cache) | $< 1,800\text{ ns}$ | **220.0 ns** (NVMe sync ~25 µs) | **PASS** |
 | `fingate_month3` | 5-Check Inline Risk Core (100,000 orders) | $< 450\text{ ns}$ | **126.8 ns** | **PASS** |
 | `fingate_month4` | Core In-Memory Multiplexer (50,000 orders) | $< 1,200\text{ ns}$ | **530.0 ns** | **PASS** |
 | `fingate_month4` | Live Async Loopback TCP (1,000 orders) | $< 50.0\text{ µs}$ | **37.94 µs** | **PASS** |
-| `fingate_month5` | 6-Layer Kill Switch (1,000 mass cancels) | $< 50.0\text{ µs}$ | **1.00 µs** | **PASS** |
+| `fingate_month5` | 6-Layer Kill Switch (1,000 mass cancels) | $< 50.0\text{ µs}$ | **22.04 µs** | **PASS** |
 | `fingate_month6` | Drop-Copy Reconciler (50,000 fills) | $< 600\text{ ns}$ | **489.9 ns** | **PASS** |
 
 ---
