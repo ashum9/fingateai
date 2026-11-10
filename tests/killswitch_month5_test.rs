@@ -63,9 +63,17 @@ fn test_month5_telemetry_atomic_counters_and_prometheus_render() {
 fn test_month5_logout_frame_and_socket_rst() {
     use std::net::{TcpListener, TcpStream};
     use traffic_gateway::killswitch::layers::{
-        build_logout_frame, configure_socket_hard_rst, DefaultHardwareWatchdogHook,
-        DefaultKernelDropHook, HardwareWatchdogTripHook, KernelPacketDropHook,
+        build_logout_frame, build_mass_cancel_frame, configure_socket_hard_rst,
+        DefaultHardwareWatchdogHook, DefaultKernelDropHook, HardwareWatchdogTripHook,
+        KernelPacketDropHook,
     };
+
+    // 0. Verify Mass Cancel frame generation (35=q)
+    let mass_frame = build_mass_cancel_frame("MASS-KILL-TEST");
+    let mass_text = String::from_utf8(mass_frame.clone()).unwrap();
+    assert!(mass_text.starts_with("8=FIX.4.4\x019="));
+    assert!(mass_text.contains("\x0135=q\x0111=MASS-KILL-TEST\x01530=7\x01"));
+    assert!(mass_text.ends_with("\x01"));
 
     // 1. Verify Logout frame generation and checksum
     let frame = build_logout_frame("EMERGENCY_KILL_SWITCH");

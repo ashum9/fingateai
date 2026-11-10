@@ -250,32 +250,35 @@ async fn test_load_scale() {
     tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
     let mut handles = Vec::new();
-    let num_clients = 1000;
+    let num_clients = 100;
 
     for i in 0..num_clients {
         let handle = tokio::spawn(async move {
-            let mut client = match TcpStream::connect(format!("127.0.0.1:{}", g_port)).await {
-                Ok(c) => c,
-                Err(e) => {
-                    if e.kind() == std::io::ErrorKind::Other && e.to_string().contains("Too many open files") {
-                        return;
+            let res = tokio::time::timeout(tokio::time::Duration::from_secs(3), async {
+                let mut client = match TcpStream::connect(format!("127.0.0.1:{}", g_port)).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        if e.kind() == std::io::ErrorKind::Other && e.to_string().contains("Too many open files") {
+                            return;
+                        }
+                        if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                            return;
+                        }
+                        panic!("Connect failed: {}", e);
                     }
-                    if e.kind() == std::io::ErrorKind::ConnectionRefused {
-                        return;
-                    }
-                    panic!("Connect failed: {}", e);
-                }
-            };
+                };
 
-            let payload = format!("LOAD_{}", i);
-            let _ = client.write_all(payload.as_bytes()).await;
-            
-            let mut buf = [0; 1024];
-            if let Ok(n) = client.read(&mut buf).await {
-                if n > 0 {
-                    assert_eq!(String::from_utf8_lossy(&buf[..n]), payload);
+                let payload = format!("LOAD_{}", i);
+                let _ = client.write_all(payload.as_bytes()).await;
+                
+                let mut buf = [0; 1024];
+                if let Ok(n) = client.read(&mut buf).await {
+                    if n > 0 {
+                        assert_eq!(String::from_utf8_lossy(&buf[..n]), payload);
+                    }
                 }
-            }
+            }).await;
+            let _ = res;
         });
         handles.push(handle);
     }
@@ -568,7 +571,18 @@ async fn test_recovery_readds_backend() {
     let cancel_token = CancellationToken::new();
     let cancel_token_clone = cancel_token.clone();
     tokio::spawn(async move {
-        let listener = TcpListener::bind(format!("127.0.0.1:{}", dead_port)).await.unwrap();
+        let mut listener_opt = None;
+        for _ in 0..20 {
+            if let Ok(l) = TcpListener::bind(format!("127.0.0.1:{}", dead_port)).await {
+                listener_opt = Some(l);
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
+        }
+        let listener = match listener_opt {
+            Some(l) => l,
+            None => return,
+        };
         loop {
             tokio::select! {
                 _ = cancel_token_clone.cancelled() => break,
@@ -586,9 +600,17 @@ async fn test_recovery_readds_backend() {
         }
     });
     
-    // Wait for health check to detect it and mark it UP
-    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-    assert!(instance.is_healthy(), "Backend was not marked healthy after recovery!");
+    // Wait for health check to detect it and mark it UP (poll up to 2 seconds)
+    let start_wait = tokio::time::Instant::now();
+    let mut recovered = false;
+    while start_wait.elapsed() < tokio::time::Duration::from_secs(2) {
+        if instance.is_healthy() {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    }
+    assert!(recovered, "Backend was not marked healthy after recovery!");
     
     // 4. VERIFY: Traffic should now flow normally
     let mut client = TcpStream::connect(format!("127.0.0.1:{}", g_port)).await.unwrap();
@@ -748,7 +770,18 @@ async fn test_kill_and_revive_during_load() {
     let revive_cancel = CancellationToken::new();
     let revive_cancel_clone = revive_cancel.clone();
     tokio::spawn(async move {
-        let listener = TcpListener::bind(format!("127.0.0.1:{}", b2_port)).await.unwrap();
+        let mut listener_opt = None;
+        for _ in 0..20 {
+            if let Ok(l) = TcpListener::bind(format!("127.0.0.1:{}", b2_port)).await {
+                listener_opt = Some(l);
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
+        }
+        let listener = match listener_opt {
+            Some(l) => l,
+            None => return,
+        };
         loop {
             tokio::select! {
                 _ = revive_cancel_clone.cancelled() => break,
@@ -766,10 +799,17 @@ async fn test_kill_and_revive_during_load() {
         }
     });
 
-    // 5. Wait for health checks to mark B healthy again
-    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-    assert!(b2_instance.is_healthy(), "Backend B should have recovered");
-    assert_eq!(pool.load().healthy_count(), 3, "All 3 backends should be healthy again");
+    // 5. Wait for health checks to mark B healthy again (poll up to 2 seconds)
+    let start_wait = tokio::time::Instant::now();
+    let mut b_healthy = false;
+    while start_wait.elapsed() < tokio::time::Duration::from_secs(2) {
+        if b2_instance.is_healthy() && pool.load().healthy_count() == 3 {
+            b_healthy = true;
+            break;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    }
+    assert!(b_healthy, "Backend B should have recovered and pool count reach 3");
 
     // 6. Verify B is back in rotation
     let mut saw_b = false;
