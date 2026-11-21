@@ -13,6 +13,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+pub mod mmap_replay;
+
 pub const WAL_MAGIC: [u8; 4] = [0x46, 0x47, 0x57, 0x4C]; // "FGWL" - FinGate Write Log
 pub const WAL_VERSION: u16 = 1;
 pub const HEADER_SIZE: usize = 48; // Magic(4) + Ver(2) + Flags(2) + Seq(8) + Ts(8) + Len(4) + PrevHash(16) + CRC(4) = 48 bytes
@@ -370,7 +372,7 @@ impl WriteAheadLog {
 
 /// Lightweight deterministic 16-byte rolling hash-chain step:
 /// mixes `prev_hash`, `payload`, and `seq_num` using 64-bit FNV/Murmur-style prime arithmetic.
-fn compute_hash_chain_step(prev_hash: &[u8; 16], payload: &[u8], seq_num: u64) -> [u8; 16] {
+pub(crate) fn compute_hash_chain_step(prev_hash: &[u8; 16], payload: &[u8], seq_num: u64) -> [u8; 16] {
     let mut h0 = u64::from_le_bytes(prev_hash[0..8].try_into().unwrap()) ^ 0xcbf29ce484222325;
     let mut h1 = u64::from_le_bytes(prev_hash[8..16].try_into().unwrap()) ^ 0x100000001b3;
 

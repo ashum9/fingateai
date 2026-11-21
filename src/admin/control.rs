@@ -117,6 +117,127 @@ pub struct ReproducerTraceDump {
     pub risk_headroom: Option<RiskHeadroomSnapshot>,
 }
 
+/// Pipeline stage indices for Phase D8 lock-free per-stage latency telemetry.
+pub const STAGE_INGRESS: usize = 0;
+pub const STAGE_CODEC: usize = 1;
+pub const STAGE_RISK_GREEKS: usize = 2;
+pub const STAGE_ORDER_FSM: usize = 3;
+pub const STAGE_WAL: usize = 4;
+pub const STAGE_UPLINK: usize = 5;
+pub const NUM_PIPELINE_STAGES: usize = 6;
+
+pub const STAGE_NAMES: [&str; NUM_PIPELINE_STAGES] = [
+    "Ingress (SHM/TCP)",
+    "Codec Decode",
+    "Risk + SIMD SPAN",
+    "Order FSM (35=G)",
+    "WAL Enqueue",
+    "Venue Uplink",
+];
+
+const LATENCY_BUCKET_BOUNDS_NS: [u64; 24] = [
+    10, 20, 40, 80, 120, 160, 250, 400, 650, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000,
+    128_000, 256_000, 512_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000, u64::MAX,
+];
+
+/// Wait-free per-stage atomic latency histogram (`0` locks, `0` heap allocs on `record`).
+pub struct AtomicStageHistogram {
+    buckets: [AtomicU64; 24],
+    count: AtomicU64,
+    sum_ns: AtomicU64,
+    max_ns: AtomicU64,
+}
+
+impl Default for AtomicStageHistogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AtomicStageHistogram {
+    pub fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            count: AtomicU64::new(0),
+            sum_ns: AtomicU64::new(0),
+            max_ns: AtomicU64::new(0),
+        }
+    }
+
+    #[inline(always)]
+    pub fn record(&self, latency_ns: u64) {
+        let mut idx = LATENCY_BUCKET_BOUNDS_NS.len() - 1;
+        for (i, &bound) in LATENCY_BUCKET_BOUNDS_NS.iter().enumerate() {
+            if latency_ns <= bound {
+                idx = i;
+                break;
+            }
+        }
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_ns.fetch_add(latency_ns, Ordering::Relaxed);
+        let mut cur_max = self.max_ns.load(Ordering::Relaxed);
+        while latency_ns > cur_max {
+            match self.max_ns.compare_exchange_weak(
+                cur_max,
+                latency_ns,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur_max = v,
+            }
+        }
+    }
+
+    pub fn snapshot(&self, stage: &str) -> StageLatencySnapshot {
+        let count = self.count.load(Ordering::Relaxed);
+        let sum = self.sum_ns.load(Ordering::Relaxed);
+        let max_ns = self.max_ns.load(Ordering::Relaxed);
+        let mut counts = [0u64; 24];
+        for i in 0..24 {
+            counts[i] = self.buckets[i].load(Ordering::Relaxed);
+        }
+        let quantile = |q: f64| -> u64 {
+            if count == 0 {
+                return 0;
+            }
+            let target = ((count as f64) * q).ceil().max(1.0) as u64;
+            let mut acc = 0u64;
+            for (i, &c) in counts.iter().enumerate() {
+                acc += c;
+                if acc >= target {
+                    let b = LATENCY_BUCKET_BOUNDS_NS[i];
+                    return if b == u64::MAX { max_ns } else { b.min(max_ns) };
+                }
+            }
+            max_ns
+        };
+        StageLatencySnapshot {
+            stage: stage.to_string(),
+            samples: count,
+            mean_ns: if count > 0 { sum / count } else { 0 },
+            p50_ns: quantile(0.50),
+            p99_ns: quantile(0.99),
+            p99_9_ns: quantile(0.999),
+            p99_99_ns: quantile(0.9999),
+            max_ns,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageLatencySnapshot {
+    pub stage: String,
+    pub samples: u64,
+    pub mean_ns: u64,
+    pub p50_ns: u64,
+    pub p99_ns: u64,
+    pub p99_9_ns: u64,
+    pub p99_99_ns: u64,
+    pub max_ns: u64,
+}
+
 /// Shared state backing the Enterprise Control Plane.
 pub struct ControlPlaneState {
     pub auth_token: String,
@@ -125,6 +246,10 @@ pub struct ControlPlaneState {
     pub wal_synced_seq: Arc<AtomicU64>,
     pub venue_connections_active: Arc<AtomicU64>,
     pub drop_copy_drift_shares: Arc<AtomicU64>,
+    /// Phase D5/D8: Current active VSR quorum fencing view epoch.
+    pub vsr_view_epoch: Arc<AtomicU64>,
+    /// Phase D8: Lock-free per-stage pipeline latency histograms.
+    pub stage_histograms: Arc<[AtomicStageHistogram; NUM_PIPELINE_STAGES]>,
     pub session_registry: parking_lot_stub::RwLock<HashMap<u32, SessionInspectEntry>>,
     pub last_reproducer: parking_lot_stub::RwLock<Option<ReproducerTraceDump>>,
     /// Latest risk snapshot pushed by the risk engine (None until first report).
@@ -166,10 +291,20 @@ impl ControlPlaneState {
             wal_synced_seq: Arc::new(AtomicU64::new(1)),
             venue_connections_active: Arc::new(AtomicU64::new(1)),
             drop_copy_drift_shares: Arc::new(AtomicU64::new(0)),
+            vsr_view_epoch: Arc::new(AtomicU64::new(1)),
+            stage_histograms: Arc::new(std::array::from_fn(|_| AtomicStageHistogram::new())),
             session_registry: parking_lot_stub::RwLock::new(HashMap::new()),
             last_reproducer: parking_lot_stub::RwLock::new(None),
             risk_headroom: parking_lot_stub::RwLock::new(None),
             recent_frames: parking_lot_stub::RwLock::new(VecDeque::with_capacity(RECENT_FRAME_CAPACITY)),
+        }
+    }
+
+    /// Phase D8: Wait-free hot-path latency sample recording (`0` locks, `0` allocs).
+    #[inline(always)]
+    pub fn record_stage_latency_ns(&self, stage_idx: usize, latency_ns: u64) {
+        if stage_idx < NUM_PIPELINE_STAGES {
+            self.stage_histograms[stage_idx].record(latency_ns);
         }
     }
 
@@ -322,6 +457,19 @@ impl ControlPlaneState {
                     "action": "EMERGENCY_KILL_SWITCH_RESET",
                     "status": "NORMAL_OPERATIONS",
                     "timestamp_utc": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+                });
+                HttpResponse::ok_json(payload.to_string())
+            }
+
+            ("GET", "/api/v1/telemetry/stages") => {
+                let stages: Vec<StageLatencySnapshot> = (0..NUM_PIPELINE_STAGES)
+                    .map(|i| self.stage_histograms[i].snapshot(STAGE_NAMES[i]))
+                    .collect();
+                let payload = serde_json::json!({
+                    "vsr_view_epoch": self.vsr_view_epoch.load(Ordering::Relaxed),
+                    "kill_switch_active": self.kill_switch_active.load(Ordering::Relaxed),
+                    "wal_synced_seq": self.wal_synced_seq.load(Ordering::Relaxed),
+                    "stages": stages
                 });
                 HttpResponse::ok_json(payload.to_string())
             }

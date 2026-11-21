@@ -36,6 +36,15 @@ This directory contains the modular, task-by-task implementation checklists for 
 
 ---
 
+## Part D: World-Class Codebase Parity & Ship-Readiness Engineering (8-Phase Plan)
+
+| Plan File | Phase Track | Status | Key Deliverables & Target Metrics |
+| :--- | :--- | :---: | :--- |
+| **[`plan/d_beat_market_leaders_engineering_plan.md`](d_beat_market_leaders_engineering_plan.md)** | **Phases D1–D4: IPC, Multi-Protocol, OMS FSM & Derivatives Risk** | **DONE** | Zero-copy POSIX `MAP_SHARED` SHM IPC (`src/ipc`), 6 zero-copy protocols + FIX repeating groups (`src/protocol`), `35=G` race-proof `OrderLifecycleFsm` (`src/oms`) + zero-alloc `FastDropCopyReconciler`, inline SIMD Portfolio Greeks + 16-pt SPAN + working-order convex-hull envelope (`src/risk/portfolio_greeks.rs`). |
+| **[`plan/d_beat_market_leaders_engineering_plan.md`](d_beat_market_leaders_engineering_plan.md)** | **Phases D5–D8: `VSR` Quorum HA, `VOPR`, Live Uplink & Polyglot Ship** | **DONE** | 3-node `VSR` view-fenced quorum HA + peer bitrot repair (`src/shield/vsr_consensus.rs`), 4KB `O_DIRECT` + `mmap` WAL replayer (`src/wal/mmap_replay.rs`), `fingate-vopr` 10,000-seed cluster simulator + `0 B` global allocator gate, live outbound TCP/`kTLS` venue uplink (`src/uplink`), C11/C++17 ABI (`include/fingate.h`) + Python SHM SDK + per-stage telemetry + `fingate_ship_gate`. |
+
+---
+
 ## How to Dispatch Subagents
 
 Each file is completely self-contained with:

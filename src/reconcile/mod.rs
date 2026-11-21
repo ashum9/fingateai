@@ -606,3 +606,417 @@ impl ReconciliationEngine {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Phase D3: Zero-Allocation High-Speed Drop-Copy Reconciler (< 120 ns, 0 allocs)
+// ---------------------------------------------------------------------------
+
+/// Copy-only zero-allocation reconciliation outcome for hot-path `reconcile_wire_fast`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastReconcileOutcome {
+    Matched { reconciled_qty: u64 },
+    AcknowledgedNew,
+    CancelledConfirmed,
+    DuplicateExecId,
+    PhantomFill { unmatched_qty: u64 },
+    Overfill { ordered_qty: u64, drop_copy_cum_qty: u64 },
+    CumQtyGap { expected_cum_qty: u64, reported_cum_qty: u64 },
+    PriceDeviation,
+    VolumeMismatch { expected_cum_qty: u64, drop_copy_cum_qty: u64 },
+    InvalidMessage,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(align(64))]
+struct FastOrderEntry {
+    cl_ord_id_hash: u64,
+    symbol_hash: u64,
+    ordered_qty: u64,
+    internal_cum_qty: u64,
+    drop_copy_cum_qty: u64,
+    avg_px_e4: u64,
+    side: u8,
+    is_cancelled: bool,
+    occupied: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FastSymbolBook {
+    symbol_hash: u64,
+    internal_net_pos: i64,
+    drop_copy_net_pos: i64,
+    last_px_e4: u64,
+    drift_detected_at_ns: u64,
+    occupied: bool,
+}
+
+/// Parse an ASCII decimal number (e.g. `"150.25"`) into fixed-point `1e-4` integer ticks
+/// with ZERO heap allocations and ZERO floating-point formatting.
+#[inline(always)]
+fn parse_fixed_e4(bytes: &[u8]) -> u64 {
+    let mut whole: u64 = 0;
+    let mut frac: u64 = 0;
+    let mut frac_digits: u32 = 0;
+    let mut seen_dot = false;
+    for &b in bytes {
+        if b == b'.' {
+            seen_dot = true;
+        } else if b.is_ascii_digit() {
+            let d = (b - b'0') as u64;
+            if !seen_dot {
+                whole = whole.wrapping_mul(10).wrapping_add(d);
+            } else if frac_digits < 4 {
+                frac = frac.wrapping_mul(10).wrapping_add(d);
+                frac_digits += 1;
+            }
+        }
+    }
+    while frac_digits < 4 {
+        frac = frac.wrapping_mul(10);
+        frac_digits += 1;
+    }
+    whole.wrapping_mul(10_000).wrapping_add(frac)
+}
+
+/// Phase D3: Pre-allocated, zero-allocation Drop-Copy Reconciliation Engine (`< 120 ns` mean).
+///
+/// Replaces `String` allocations and `HashMap`/`BTreeMap` lookups on the hot wire path
+/// with FNV-64 hashed power-of-2 open-addressed flat tables.
+pub struct FastDropCopyReconciler {
+    orders: Vec<FastOrderEntry>,
+    order_mask: usize,
+    seen_exec_ids: Vec<u64>,
+    exec_mask: usize,
+    books: Vec<FastSymbolBook>,
+    book_mask: usize,
+    max_drift_shares: u64,
+    max_drift_duration_ns: u64,
+    max_price_dev_bps: u64,
+    halt_on_phantom_fill: bool,
+    pub total_reports: u64,
+    pub matched_count: u64,
+    pub phantom_count: u64,
+    pub duplicate_count: u64,
+    pub overfill_count: u64,
+    pub gap_count: u64,
+    pub kill_switch_tripped: bool,
+}
+
+impl FastDropCopyReconciler {
+    /// Pre-allocate fixed open-addressed tables upfront (cold path only).
+    pub fn new(config: &ReconcileConfig) -> Self {
+        let order_cap = 32_768usize;
+        let exec_cap = 131_072usize;
+        let book_cap = 1_024usize;
+        Self {
+            orders: vec![FastOrderEntry::default(); order_cap],
+            order_mask: order_cap - 1,
+            seen_exec_ids: vec![0u64; exec_cap],
+            exec_mask: exec_cap - 1,
+            books: vec![FastSymbolBook::default(); book_cap],
+            book_mask: book_cap - 1,
+            max_drift_shares: config.max_drift_shares,
+            max_drift_duration_ns: config.max_drift_duration.as_nanos() as u64,
+            max_price_dev_bps: (config.max_price_deviation_pct * 10_000.0) as u64,
+            halt_on_phantom_fill: config.halt_on_phantom_fill,
+            total_reports: 0,
+            matched_count: 0,
+            phantom_count: 0,
+            duplicate_count: 0,
+            overfill_count: 0,
+            gap_count: 0,
+            kill_switch_tripped: false,
+        }
+    }
+
+    #[inline(always)]
+    fn nz(h: u64) -> u64 {
+        if h == 0 { 1 } else { h }
+    }
+
+    #[inline(always)]
+    fn find_order_slot(&self, cl_hash: u64) -> Option<usize> {
+        let k = Self::nz(cl_hash);
+        let mut idx = (k as usize) & self.order_mask;
+        for _ in 0..32 {
+            let e = &self.orders[idx];
+            if !e.occupied {
+                return None;
+            }
+            if e.cl_ord_id_hash == k {
+                return Some(idx);
+            }
+            idx = (idx + 1) & self.order_mask;
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn upsert_book(&mut self, sym_hash: u64) -> usize {
+        let k = Self::nz(sym_hash);
+        let mut idx = (k as usize) & self.book_mask;
+        for _ in 0..32 {
+            if !self.books[idx].occupied {
+                self.books[idx].occupied = true;
+                self.books[idx].symbol_hash = k;
+                return idx;
+            }
+            if self.books[idx].symbol_hash == k {
+                return idx;
+            }
+            idx = (idx + 1) & self.book_mask;
+        }
+        0
+    }
+
+    #[inline(always)]
+    fn mark_exec_id_seen(&mut self, exec_hash: u64) -> bool {
+        let k = Self::nz(exec_hash);
+        let mut idx = (k as usize) & self.exec_mask;
+        for _ in 0..32 {
+            let cur = self.seen_exec_ids[idx];
+            if cur == 0 {
+                self.seen_exec_ids[idx] = k;
+                return true;
+            }
+            if cur == k {
+                return false;
+            }
+            idx = (idx + 1) & self.exec_mask;
+        }
+        // Evict slot on probe saturation to keep wait-free O(1) bound
+        self.seen_exec_ids[(k as usize) & self.exec_mask] = k;
+        true
+    }
+
+    /// Register an outbound internal order with ZERO heap allocations.
+    #[inline]
+    pub fn register_internal_order_fast(
+        &mut self,
+        cl_ord_id: &[u8],
+        symbol: &[u8],
+        side: u8,
+        qty: u64,
+        px_e4: u64,
+    ) -> bool {
+        let cl_hash = Self::nz(crate::protocol::fnv1a_64(cl_ord_id));
+        let sym_hash = Self::nz(crate::protocol::fnv1a_64(symbol));
+        let mut idx = (cl_hash as usize) & self.order_mask;
+        for _ in 0..32 {
+            let e = &mut self.orders[idx];
+            if !e.occupied || e.cl_ord_id_hash == cl_hash {
+                e.cl_ord_id_hash = cl_hash;
+                e.symbol_hash = sym_hash;
+                e.ordered_qty = qty;
+                e.internal_cum_qty = 0;
+                e.drop_copy_cum_qty = 0;
+                e.avg_px_e4 = px_e4;
+                e.side = side;
+                e.is_cancelled = false;
+                e.occupied = true;
+                let bidx = self.upsert_book(sym_hash);
+                self.books[bidx].last_px_e4 = px_e4;
+                return true;
+            }
+            idx = (idx + 1) & self.order_mask;
+        }
+        false
+    }
+
+    /// Record an internal gateway fill with ZERO heap allocations.
+    #[inline]
+    pub fn record_internal_fill_fast(&mut self, cl_ord_id: &[u8], fill_qty: u64, fill_px_e4: u64) -> bool {
+        let cl_hash = Self::nz(crate::protocol::fnv1a_64(cl_ord_id));
+        let Some(idx) = self.find_order_slot(cl_hash) else {
+            return false;
+        };
+        self.orders[idx].internal_cum_qty += fill_qty;
+        let sym_hash = self.orders[idx].symbol_hash;
+        let side = self.orders[idx].side;
+        let bidx = self.upsert_book(sym_hash);
+        if side == 1 {
+            self.books[bidx].internal_net_pos += fill_qty as i64;
+        } else {
+            self.books[bidx].internal_net_pos -= fill_qty as i64;
+        }
+        if fill_px_e4 > 0 {
+            self.books[bidx].last_px_e4 = fill_px_e4;
+        }
+        true
+    }
+
+    /// Reconcile a raw FIX `35=8` `FixWireView` directly from wire slices (`< 120 ns`, **0 bytes allocated**).
+    #[inline]
+    pub fn reconcile_wire_fast(&mut self, view: &FixWireView<'_>, now_ns: u64) -> FastReconcileOutcome {
+        let Some(mt) = view.msg_type() else {
+            return FastReconcileOutcome::InvalidMessage;
+        };
+        if mt != "8" {
+            return FastReconcileOutcome::InvalidMessage;
+        }
+        self.total_reports += 1;
+
+        if let Some(exec_bytes) = view.get_raw(17) {
+            if !exec_bytes.is_empty() {
+                let exec_hash = crate::protocol::fnv1a_64(exec_bytes);
+                if !self.mark_exec_id_seen(exec_hash) {
+                    self.duplicate_count += 1;
+                    return FastReconcileOutcome::DuplicateExecId;
+                }
+            }
+        }
+
+        let exec_type = view
+            .get_raw(150)
+            .and_then(|b| b.first().copied())
+            .unwrap_or(b'0');
+
+        if exec_type == b'0' {
+            return FastReconcileOutcome::AcknowledgedNew;
+        }
+
+        let cl_bytes = view.get_raw(11).unwrap_or(b"");
+        let cl_hash = Self::nz(crate::protocol::fnv1a_64(cl_bytes));
+
+        if exec_type == b'4' {
+            if let Some(idx) = self.find_order_slot(cl_hash) {
+                self.orders[idx].is_cancelled = true;
+            }
+            return FastReconcileOutcome::CancelledConfirmed;
+        }
+
+        let sym_bytes = view.get_raw(55).unwrap_or(b"");
+        let sym_hash = Self::nz(crate::protocol::fnv1a_64(sym_bytes));
+        let side = view.get_u64(54).unwrap_or(1) as u8;
+        let last_qty = view.get_u64(32).unwrap_or(0);
+        let cum_qty = view.get_u64(14).unwrap_or(0);
+        let last_px_e4 = view.get_raw(31).map(parse_fixed_e4).unwrap_or(0);
+
+        let bidx = self.upsert_book(sym_hash);
+        if last_px_e4 > 0 {
+            self.books[bidx].last_px_e4 = last_px_e4;
+        }
+
+        let Some(oidx) = self.find_order_slot(cl_hash) else {
+            // Phantom fill for unknown order
+            if side == 1 {
+                self.books[bidx].drop_copy_net_pos += last_qty as i64;
+            } else {
+                self.books[bidx].drop_copy_net_pos -= last_qty as i64;
+            }
+            self.phantom_count += 1;
+            if self.halt_on_phantom_fill {
+                self.kill_switch_tripped = true;
+            }
+            self.evaluate_book_fast(bidx, now_ns);
+            return FastReconcileOutcome::PhantomFill { unmatched_qty: last_qty };
+        };
+
+        let ord_side = self.orders[oidx].side;
+        if ord_side == 1 {
+            self.books[bidx].drop_copy_net_pos += last_qty as i64;
+        } else {
+            self.books[bidx].drop_copy_net_pos -= last_qty as i64;
+        }
+
+        let expected_dc = self.orders[oidx].drop_copy_cum_qty + last_qty;
+        if self.orders[oidx].is_cancelled && last_qty > 0 {
+            self.orders[oidx].drop_copy_cum_qty = expected_dc;
+            self.phantom_count += 1;
+            if self.halt_on_phantom_fill {
+                self.kill_switch_tripped = true;
+            }
+            self.evaluate_book_fast(bidx, now_ns);
+            return FastReconcileOutcome::PhantomFill { unmatched_qty: last_qty };
+        }
+
+        let ordered_qty = self.orders[oidx].ordered_qty;
+        let mut dc_cum = expected_dc;
+        if cum_qty != expected_dc {
+            self.gap_count += 1;
+            if cum_qty > expected_dc {
+                let missing = cum_qty - expected_dc;
+                if ord_side == 1 {
+                    self.books[bidx].drop_copy_net_pos += missing as i64;
+                } else {
+                    self.books[bidx].drop_copy_net_pos -= missing as i64;
+                }
+            }
+            dc_cum = cum_qty;
+            self.orders[oidx].drop_copy_cum_qty = dc_cum;
+            if dc_cum <= ordered_qty {
+                self.evaluate_book_fast(bidx, now_ns);
+                return FastReconcileOutcome::CumQtyGap {
+                    expected_cum_qty: expected_dc,
+                    reported_cum_qty: cum_qty,
+                };
+            }
+        }
+        self.orders[oidx].drop_copy_cum_qty = dc_cum;
+
+        if dc_cum > ordered_qty {
+            self.overfill_count += 1;
+            if self.halt_on_phantom_fill {
+                self.kill_switch_tripped = true;
+            }
+            self.evaluate_book_fast(bidx, now_ns);
+            return FastReconcileOutcome::Overfill {
+                ordered_qty,
+                drop_copy_cum_qty: dc_cum,
+            };
+        }
+
+        let avg_px_e4 = self.orders[oidx].avg_px_e4;
+        if last_px_e4 > 0 && avg_px_e4 > 0 {
+            let diff = last_px_e4.abs_diff(avg_px_e4);
+            // diff / avg_px > max_price_dev_bps / 10_000  <=>  diff * 10_000 > avg_px * max_price_dev_bps
+            if (diff as u128) * 10_000 > (avg_px_e4 as u128) * (self.max_price_dev_bps as u128) {
+                self.evaluate_book_fast(bidx, now_ns);
+                return FastReconcileOutcome::PriceDeviation;
+            }
+        }
+
+        self.evaluate_book_fast(bidx, now_ns);
+
+        let internal_cum = self.orders[oidx].internal_cum_qty;
+        if cum_qty != internal_cum {
+            FastReconcileOutcome::VolumeMismatch {
+                expected_cum_qty: internal_cum,
+                drop_copy_cum_qty: cum_qty,
+            }
+        } else {
+            self.matched_count += 1;
+            FastReconcileOutcome::Matched { reconciled_qty: last_qty }
+        }
+    }
+
+    #[inline(always)]
+    fn evaluate_book_fast(&mut self, bidx: usize, now_ns: u64) {
+        let book = &mut self.books[bidx];
+        let drift = (book.internal_net_pos - book.drop_copy_net_pos).unsigned_abs();
+        if drift <= self.max_drift_shares {
+            book.drift_detected_at_ns = 0;
+        } else if book.drift_detected_at_ns == 0 {
+            book.drift_detected_at_ns = now_ns.max(1);
+        } else if now_ns.saturating_sub(book.drift_detected_at_ns) >= self.max_drift_duration_ns {
+            self.kill_switch_tripped = true;
+        }
+    }
+
+    #[inline(always)]
+    pub fn symbol_drift(&self, symbol: &[u8]) -> i64 {
+        let k = Self::nz(crate::protocol::fnv1a_64(symbol));
+        let mut idx = (k as usize) & self.book_mask;
+        for _ in 0..32 {
+            let b = &self.books[idx];
+            if !b.occupied {
+                return 0;
+            }
+            if b.symbol_hash == k {
+                return b.internal_net_pos - b.drop_copy_net_pos;
+            }
+            idx = (idx + 1) & self.book_mask;
+        }
+        0
+    }
+}

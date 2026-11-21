@@ -1,0 +1,343 @@
+//! Phase D6: Hard Zero-Allocation Global Allocator Enforcement Gate (`tests/zero_alloc_hotpath_test.rs`).
+//!
+//! Installs a custom `#[global_allocator]` (`CountingAllocator`) and strictly proves
+//! **`assert_eq!(bytes_allocated, 0)`** across EVERY single hot-path subsystem in FinGate:
+//! 1. FIX 4.4 Wire Parse + Repeating Group Iter + `normalize_fix_view`
+//! 2. CME iLink 3 SBE Binary Decode
+//! 3. Nasdaq OUCH 5.0 Binary Encode + Decode
+//! 4. Cboe BOE3 Binary Encode + Decode
+//! 5. NSE India Trimmed NNF (`TRIM`) Binary Encode + Decode
+//! 6. Zero-Alloc Byte-Slice JSON Order Scanner
+//! 7. Dense 5-Check `PreTradeRiskEngine::check_order_slot`
+//! 8. SIMD 16-Point SPAN + Portfolio Greeks + House Group Rollup (`PortfolioGreeksEngine`)
+//! 9. In-Flight `35=G` + `PartialFill` `OrderLifecycleFsm`
+//! 10. `FastClOrdIdRouter` outbound register + fill route
+//! 11. `FastDropCopyReconciler::reconcile_wire_fast`
+//! 12. 6-Layer `KillSwitchEngine::execute_emergency_shutdown_zero_alloc` (1,000 live orders!)
+//! 13. PCIe FPGA BAR0 Seqlock `publish_limits` + 4-Cycle `FpgaEdgeGatekeeperModel`
+//! 14. POSIX `MappedShmChannel` Pod <-> Gateway zero-copy round-trip
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use traffic_gateway::fix::wire::{FixFrameBuilder, FixWireView};
+use traffic_gateway::hw_sync::bar0::{FpgaBar0Registers, FpgaEdgeGatekeeperModel};
+use traffic_gateway::ipc::shm_channel::{
+    MappedShmChannel, ShmOrderVerdict, VERDICT_APPROVED,
+};
+use traffic_gateway::killswitch::layers::KillSwitchEngine;
+use traffic_gateway::oms::order_fsm::OrderLifecycleFsm;
+use traffic_gateway::protocol::boe3::{decode_boe3_zero_copy, encode_boe3_new_order};
+use traffic_gateway::protocol::fast_json::decode_fast_json_zero_copy;
+use traffic_gateway::protocol::nse_trim::{
+    decode_nse_trim_zero_copy, encode_nse_trim_order, NSE_TRIM_TX_NEW_ORDER,
+};
+use traffic_gateway::protocol::ouch5::{decode_ouch5_zero_copy, encode_ouch5_enter};
+use traffic_gateway::protocol::sbe_ilink3::{decode_ilink3_zero_copy, encode_ilink3_new_order};
+use traffic_gateway::protocol::{normalize_fix_view, NormalizedOrderEvent, SIDE_BUY};
+use traffic_gateway::reconcile::{FastDropCopyReconciler, FastReconcileOutcome, ReconcileConfig};
+use traffic_gateway::risk::engine::{AccountRiskConfig, InstrumentRiskConfig, PreTradeRiskEngine};
+use traffic_gateway::risk::portfolio_greeks::{
+    ContractGreeks, PortfolioGreekLimits, PortfolioGreeksEngine, SpanRiskArray,
+};
+use traffic_gateway::shield::multiplexer::FastClOrdIdRouter;
+
+struct CountingAllocator;
+
+static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        System.alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        System.dealloc(ptr, layout)
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        System.realloc(ptr, layout, new_size)
+    }
+}
+
+#[global_allocator]
+static GLOBAL_ALLOC: CountingAllocator = CountingAllocator;
+
+#[inline(never)]
+fn assert_zero_alloc<F: FnOnce()>(stage: &str, f: F) {
+    let b0 = ALLOC_BYTES.load(Ordering::SeqCst);
+    let c0 = ALLOC_CALLS.load(Ordering::SeqCst);
+    f();
+    let b1 = ALLOC_BYTES.load(Ordering::SeqCst);
+    let c1 = ALLOC_CALLS.load(Ordering::SeqCst);
+    assert_eq!(
+        b1 - b0,
+        0,
+        "HOT-PATH ALLOCATION VIOLATION in '{}': allocated {} bytes across {} calls!",
+        stage,
+        b1 - b0,
+        c1 - c0
+    );
+    assert_eq!(
+        c1 - c0,
+        0,
+        "HOT-PATH ALLOCATION CALL VIOLATION in '{}': {} alloc calls!",
+        stage,
+        c1 - c0
+    );
+}
+
+/// Single test in this binary so no concurrent test thread introduces allocator noise.
+#[test]
+fn test_phase_d6_zero_heap_allocations_across_all_14_hot_paths() {
+    // --- Cold-path setup (pre-allocates all slabs & test fixtures once) ---
+    let mut fix_b = FixFrameBuilder::new();
+    fix_b
+        .push_str(35, "D")
+        .push_u64(34, 42)
+        .push_str(49, "POD01")
+        .push_str(56, "FINGATE")
+        .push_str(11, "ORD-ZA-001")
+        .push_str(55, "BTC-USDT")
+        .push_str(54, "1")
+        .push_u64(38, 10)
+        .push_u64(44, 95_000)
+        .push_u64(453, 2)
+        .push_str(448, "ALGO_DESK_1")
+        .push_str(448, "CLEARING_7");
+    let fix_wire = fix_b.finish_soh_bytes(false, false);
+
+    let mut exec_b = FixFrameBuilder::new();
+    exec_b
+        .push_str(35, "8")
+        .push_u64(34, 99)
+        .push_str(17, "EX-ZA-9001")
+        .push_str(37, "EXCH-9001")
+        .push_str(11, "ORD-DC-001")
+        .push_str(55, "AAPL")
+        .push_str(54, "1")
+        .push_str(150, "2")
+        .push_str(39, "2")
+        .push_u64(32, 100)
+        .push_str(31, "185.50")
+        .push_u64(14, 100)
+        .push_u64(151, 0);
+    let dc_wire = exec_b.finish_soh_bytes(false, false);
+
+    let mut ilink_buf = [0u8; 40];
+    encode_ilink3_new_order(12345, 7, true, 50, 95_000, &mut ilink_buf);
+
+    let mut ouch_buf = [0u8; 32];
+    let mut boe_buf = [0u8; 56];
+    let mut trim_buf = [0u8; 48];
+    let json_wire = br#"{"cl_ord_id":"AI-001","symbol":"NIFTY26NOV","side":"BUY","price":24500,"qty":75,"algo_id":"1234567890123"}"#;
+
+    let mut risk = PreTradeRiskEngine::new();
+    let acc_slot = risk.register_account(AccountRiskConfig {
+        account_id: "ZA_ACC".to_string(),
+        trading_group_id: 1,
+        gross_credit_limit: 500_000_000,
+        gcra_tau_ns: 10,
+        gcra_burst_limit_ns: 100_000_000,
+    });
+    risk.register_instrument(
+        1,
+        InstrumentRiskConfig {
+            max_order_qty: 10_000,
+            max_order_notional: 50_000_000,
+            price_collar_bps: 1000,
+            reference_price: 95_000,
+        },
+    );
+
+    let mut greeks = PortfolioGreeksEngine::new(4, 2, 4);
+    let glim = PortfolioGreekLimits::default();
+    greeks.configure_account(0, 0, glim);
+    greeks.configure_house_group(0, glim);
+    greeks.set_contract_greeks(
+        1,
+        ContractGreeks {
+            delta_e4: 5_000,
+            gamma_e4: 250,
+            vega_e4: 600,
+            theta_e4: -50,
+            span: SpanRiskArray {
+                scenarios: [-50, -40, -30, -20, -10, 0, 10, 20, -60, -45, -35, -25, 5, 15, 25, 35],
+            },
+        },
+    );
+
+    let mut fsm = OrderLifecycleFsm::with_capacity(256);
+    let mut router = FastClOrdIdRouter::new("FG-ZA");
+    let mut dc = FastDropCopyReconciler::new(&ReconcileConfig::default());
+
+    let ks_engine = KillSwitchEngine::new();
+    let ks_orders: Vec<String> = (0..1_000)
+        .map(|i| format!("FG-ZA-P001-{:08}", i + 1))
+        .collect();
+
+    let bar0 = FpgaBar0Registers::new(1000, 100_000_000, 90_000, 100_000, 1000, 1000);
+    let mut fpga = FpgaEdgeGatekeeperModel::new();
+
+    let shm_path = std::env::temp_dir().join(format!(
+        "fingate_za_shm_{}.shm",
+        std::process::id()
+    ));
+    let shm_gw = MappedShmChannel::create(&shm_path, 0).expect("create SHM");
+    let shm_pod = MappedShmChannel::attach(&shm_path).expect("attach SHM");
+
+    // --- Hot-path ZERO-ALLOCATION proofs ---
+
+    // 1. FIX 4.4 Parse + Repeating Group Iter + Normalization
+    assert_zero_alloc("FIX 4.4 parse + repeating_group_iter + normalize", || {
+        let view = FixWireView::parse_and_validate(&fix_wire).unwrap();
+        let mut party_count = 0usize;
+        for _p in view.repeating_group_iter(453, 448) {
+            party_count += 1;
+        }
+        assert_eq!(party_count, 2);
+        let ev = normalize_fix_view(&view, 0, 0, 1, 1000).unwrap();
+        assert_eq!(ev.qty, 10);
+    });
+
+    // 2. CME iLink 3 SBE Binary Decode
+    assert_zero_alloc("CME iLink 3 SBE decode", || {
+        let ev = decode_ilink3_zero_copy(&ilink_buf, 0, 0, 1000).unwrap();
+        assert_eq!(ev.qty, 50);
+    });
+
+    // 3. Nasdaq OUCH 5.0 Encode + Decode
+    assert_zero_alloc("Nasdaq OUCH 5.0 encode + decode", || {
+        encode_ouch5_enter(9001, true, 100, b"AAPL", 185_5000, &mut ouch_buf);
+        let ev = decode_ouch5_zero_copy(&ouch_buf, 0, 0, 1000).unwrap();
+        assert_eq!(ev.qty, 100);
+    });
+
+    // 4. Cboe BOE3 Encode + Decode
+    assert_zero_alloc("Cboe BOE3 encode + decode", || {
+        encode_boe3_new_order(1, b"BOE-ORD-1", true, 250, b"SPY", 580_0000, &mut boe_buf);
+        let ev = decode_boe3_zero_copy(&boe_buf, 0, 0, 1000).unwrap();
+        assert_eq!(ev.qty, 250);
+    });
+
+    // 5. NSE Trimmed NNF Encode + Decode
+    assert_zero_alloc("NSE Trimmed NNF encode + decode", || {
+        encode_nse_trim_order(
+            NSE_TRIM_TX_NEW_ORDER,
+            777,
+            true,
+            75,
+            2_450_000,
+            9001,
+            1_234_567_890_123,
+            0,
+            &mut trim_buf,
+        );
+        let ev = decode_nse_trim_zero_copy(&trim_buf, 0, 0, 1000).unwrap();
+        assert_eq!(ev.qty, 75);
+        assert_eq!(ev.algo_id_hash, 1_234_567_890_123);
+    });
+
+    // 6. Zero-Alloc Byte-Slice JSON Order Scanner
+    assert_zero_alloc("FastJSON zero-alloc order scan", || {
+        let ev = decode_fast_json_zero_copy(json_wire, 0, 0, 1000).unwrap();
+        assert_eq!(ev.qty, 75);
+        assert_eq!(ev.price_ticks, 24500);
+    });
+
+    // 7. Dense 5-Check Pre-Trade Risk Engine
+    assert_zero_alloc("PreTradeRiskEngine::check_order_slot", || {
+        risk.check_order_slot(acc_slot, 0xAAAA_0001, 1, true, 95_000, 10, 5_000_000)
+            .unwrap();
+    });
+
+    // 8. SIMD 16-Point SPAN + Portfolio Greeks + House Group Rollup
+    assert_zero_alloc("PortfolioGreeksEngine::check_and_commit_order (SIMD SPAN)", || {
+        greeks.check_and_commit_order(0, 1, true, 10).unwrap();
+    });
+
+    // 9. In-Flight 35=G + PartialFill OrderLifecycleFsm
+    assert_zero_alloc("OrderLifecycleFsm 35=D -> 35=G -> PartialFill -> ReplaceAck -> Fill", || {
+        fsm.submit_new(101, 0, 1, true, 100, 95_000).unwrap();
+        fsm.request_replace(101, 102, 150, 95_100).unwrap();
+        fsm.on_fill(101, 40).unwrap();
+        fsm.on_replace_ack(102).unwrap();
+        let tr = fsm.on_fill(102, 110).unwrap();
+        assert_eq!(tr.leaves_qty, 0);
+    });
+
+    // 10. FastClOrdIdRouter outbound register + fill route
+    assert_zero_alloc("FastClOrdIdRouter register + route fill", || {
+        let wid = router.register_outbound_fast(1, 0xBEEF, 100, 95_000, true, 1000);
+        let filled = router.route_inbound_fill_fast(wid.wire_seq, 100);
+        assert!(filled.is_some());
+    });
+
+    // 11. FastDropCopyReconciler zero-alloc wire reconcile
+    assert_zero_alloc("FastDropCopyReconciler register + fill + reconcile_wire_fast", || {
+        assert!(dc.register_internal_order_fast(b"ORD-DC-001", b"AAPL", 1, 100, 1_855_000));
+        assert!(dc.record_internal_fill_fast(b"ORD-DC-001", 100, 1_855_000));
+        let view = FixWireView::parse_and_validate(&dc_wire).unwrap();
+        let out = dc.reconcile_wire_fast(&view, 2_000_000);
+        assert_eq!(out, FastReconcileOutcome::Matched { reconciled_qty: 100 });
+    });
+
+    // 12. 6-Layer Kill Switch over 1,000 live working orders (0 bytes allocated!)
+    assert_zero_alloc("KillSwitchEngine::execute_emergency_shutdown_zero_alloc (1,000 orders)", || {
+        let res = ks_engine.execute_emergency_shutdown_zero_alloc(&ks_orders, 1_000_000);
+        assert_eq!(res.mass_cancels_generated, 1_000);
+        assert!(res.final_state_active);
+    });
+
+    // 13. PCIe FPGA BAR0 Seqlock publish + 4-Cycle Edge Gatekeeper
+    assert_zero_alloc("FpgaBar0Registers::publish_limits + evaluate_order", || {
+        bar0.publish_limits(1000, 90_000_000, 90_000, 100_000, 1000, 1000);
+        let (_v, cyc, _ns) = fpga.evaluate_order(&bar0, 10, 95_000);
+        assert_eq!(cyc, 4);
+    });
+
+    // 14. POSIX MappedShmChannel zero-copy round-trip
+    assert_zero_alloc("MappedShmChannel Pod <-> Gateway zero-copy round-trip", || {
+        let ev = NormalizedOrderEvent {
+            cl_ord_id_hash: 777,
+            orig_cl_ord_id_hash: 0,
+            price_ticks: 95_000,
+            qty: 10,
+            algo_id_hash: 0,
+            ingress_tsc: 1000,
+            account_slot: 0,
+            symbol_slot: 1,
+            pod_slot: 0,
+            side: SIDE_BUY,
+            action: 0,
+            protocol_id: 1,
+            flags: 0,
+            _pad: [0; 6],
+        };
+        shm_pod.pod_try_submit(ev).unwrap();
+        let got = shm_gw.gateway_try_poll_order().unwrap();
+        assert_eq!(got.cl_ord_id_hash, 777);
+        shm_gw
+            .gateway_try_publish_verdict(ShmOrderVerdict {
+                cl_ord_id_hash: got.cl_ord_id_hash,
+                wire_seq: 1,
+                leaves_qty: 0,
+                cum_qty: 10,
+                last_px: 95_000,
+                egress_tsc: 1050,
+                status: VERDICT_APPROVED,
+                reject_code: 0,
+                _pad: [0; 14],
+            })
+            .unwrap();
+        let v = shm_pod.pod_try_poll_verdict().unwrap();
+        assert_eq!(v.status, VERDICT_APPROVED);
+    });
+
+    let _ = std::fs::remove_file(&shm_path);
+}

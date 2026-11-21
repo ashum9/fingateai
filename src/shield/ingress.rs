@@ -20,6 +20,8 @@ use tokio::sync::{Mutex, Notify};
 use crate::admin::control::ControlPlaneState;
 use crate::env::HardwareTscClock;
 use crate::fix::wire::{FixFrameBuilder, FixTcpDefragmenter, FixWireView};
+use crate::ipc::shm_channel::{MappedShmChannel, ShmOrderVerdict, VERDICT_APPROVED, VERDICT_REJECTED};
+use crate::protocol::SIDE_BUY;
 use crate::ring::{SpscConsumer, SpscProducer, SpscRing};
 use crate::risk::engine::PreTradeRiskEngine;
 use crate::shield::multiplexer::{FastClOrdIdRouter, FixedWireId, StrategyPodMultiplexer};
@@ -72,11 +74,13 @@ struct RegisteredConnRing {
     closed: Arc<AtomicBool>,
 }
 
-/// Phase C1: Lock-Free Shared-Nothing Session Shield Server (`0` hot-path Mutexes).
+/// Phase C1 / D1: Lock-Free Shared-Nothing Session Shield Server (`0` hot-path Mutexes).
+/// Polls both per-connection TCP SPSC rings AND cross-process POSIX `MappedShmChannel` rings.
 pub struct LockFreeSessionShieldServer {
     pub local_addr: SocketAddr,
     listener: TcpListener,
     register_tx: std::sync::mpsc::Sender<RegisteredConnRing>,
+    shm_register_tx: std::sync::mpsc::Sender<Arc<MappedShmChannel>>,
     shutdown: Arc<Notify>,
     running: Arc<AtomicBool>,
     control_plane: Option<Arc<ControlPlaneState>>,
@@ -94,6 +98,8 @@ impl LockFreeSessionShieldServer {
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
         let (register_tx, register_rx) = std::sync::mpsc::channel::<RegisteredConnRing>();
+        let (shm_register_tx, shm_register_rx) =
+            std::sync::mpsc::channel::<Arc<MappedShmChannel>>();
         let running = Arc::new(AtomicBool::new(true));
         let running_worker = running.clone();
         let cp_worker = control_plane.clone();
@@ -105,15 +111,113 @@ impl LockFreeSessionShieldServer {
             .spawn(move || {
                 let _ = crate::sys::pin_current_thread_to_core(2);
                 let mut conns: Vec<RegisteredConnRing> = Vec::with_capacity(64);
+                let mut shm_channels: Vec<Arc<MappedShmChannel>> = Vec::with_capacity(16);
                 let mut wal_payload = [0u8; 64];
+                let mut shm_seq = 1u64;
 
                 while running_worker.load(Ordering::Relaxed) {
-                    // Drain any newly accepted connections (control path only)
+                    // Drain any newly accepted TCP connections (control path only)
                     while let Ok(new_conn) = register_rx.try_recv() {
                         conns.push(new_conn);
                     }
+                    // Drain any newly attached SHM pod channels (Phase D1)
+                    while let Ok(shm) = shm_register_rx.try_recv() {
+                        shm_channels.push(shm);
+                    }
 
                     let mut did_work = false;
+
+                    // Phase D1: Poll zero-copy POSIX SHM channels directly on core thread (< 300 ns RTT)
+                    for shm in &shm_channels {
+                        while let Some(order) = shm.gateway_try_poll_order() {
+                            did_work = true;
+                            let now_ns = HardwareTscClock::global().now_nanos();
+                            let kill_active = cp_worker
+                                .as_ref()
+                                .map(|cp| cp.kill_switch_active.load(Ordering::Relaxed))
+                                .unwrap_or(false)
+                                || shm.layout().gateway_kill_flag.load(Ordering::Relaxed) != 0;
+
+                            let verdict = if kill_active {
+                                ShmOrderVerdict {
+                                    cl_ord_id_hash: order.cl_ord_id_hash,
+                                    wire_seq: 0,
+                                    leaves_qty: 0,
+                                    cum_qty: 0,
+                                    last_px: order.price_ticks,
+                                    egress_tsc: now_ns,
+                                    status: VERDICT_REJECTED,
+                                    reject_code: 99,
+                                    _pad: [0; 14],
+                                }
+                            } else {
+                                let is_buy = order.side == SIDE_BUY;
+                                let price_u64 = order.price_ticks.max(0) as u64;
+                                match risk.check_order_slot(
+                                    order.account_slot as usize,
+                                    order.cl_ord_id_hash,
+                                    order.symbol_slot as u32,
+                                    is_buy,
+                                    price_u64,
+                                    order.qty,
+                                    now_ns,
+                                ) {
+                                    Ok(()) => {
+                                        let wire_id = router.register_outbound_fast(
+                                            order.pod_slot,
+                                            order.cl_ord_id_hash,
+                                            order.qty,
+                                            price_u64,
+                                            is_buy,
+                                            now_ns / 1_000_000,
+                                        );
+                                        let _ = router.route_inbound_fill_fast(wire_id.wire_seq, order.qty);
+                                        if let Some(ref mut log) = wal {
+                                            wal_payload[0..8].copy_from_slice(&order.cl_ord_id_hash.to_le_bytes());
+                                            wal_payload[8..16].copy_from_slice(&price_u64.to_le_bytes());
+                                            wal_payload[16..24].copy_from_slice(&order.qty.to_le_bytes());
+                                            let _ = log.append(shm_seq, now_ns, 0, &wal_payload[..24]);
+                                            shm_seq += 1;
+                                        }
+                                        ShmOrderVerdict {
+                                            cl_ord_id_hash: order.cl_ord_id_hash,
+                                            wire_seq: wire_id.wire_seq,
+                                            leaves_qty: 0,
+                                            cum_qty: order.qty,
+                                            last_px: order.price_ticks,
+                                            egress_tsc: HardwareTscClock::global().now_nanos(),
+                                            status: VERDICT_APPROVED,
+                                            reject_code: 0,
+                                            _pad: [0; 14],
+                                        }
+                                    }
+                                    Err(_) => ShmOrderVerdict {
+                                        cl_ord_id_hash: order.cl_ord_id_hash,
+                                        wire_seq: 0,
+                                        leaves_qty: 0,
+                                        cum_qty: 0,
+                                        last_px: order.price_ticks,
+                                        egress_tsc: HardwareTscClock::global().now_nanos(),
+                                        status: VERDICT_REJECTED,
+                                        reject_code: 1,
+                                        _pad: [0; 14],
+                                    },
+                                }
+                            };
+
+                            let mut pending = verdict;
+                            loop {
+                                match shm.gateway_try_publish_verdict(pending) {
+                                    Ok(()) => break,
+                                    Err(v) => {
+                                        pending = v;
+                                        std::hint::spin_loop();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     let mut i = 0;
                     while i < conns.len() {
                         let conn = &mut conns[i];
@@ -182,7 +286,11 @@ impl LockFreeSessionShieldServer {
                     }
 
                     if !did_work {
-                        std::thread::yield_now();
+                        if shm_channels.is_empty() {
+                            std::thread::yield_now();
+                        } else {
+                            std::hint::spin_loop();
+                        }
                     }
                 }
             })?;
@@ -191,10 +299,18 @@ impl LockFreeSessionShieldServer {
             local_addr,
             listener,
             register_tx,
+            shm_register_tx,
             shutdown: Arc::new(Notify::new()),
             running,
             control_plane,
         })
+    }
+
+    /// Phase D1: Attach a zero-copy POSIX SHM channel directly to the `fingate-core-0` worker loop.
+    pub fn attach_shm_channel(&self, channel: Arc<MappedShmChannel>) -> Result<()> {
+        self.shm_register_tx
+            .send(channel)
+            .map_err(|_| anyhow::anyhow!("fingate-core-0 worker shut down"))
     }
 
     pub fn shutdown(&self) {

@@ -9,3 +9,4 @@ pub mod cod_engine;
 pub mod ingress;
 pub mod multiplexer;
 pub mod standby;
+pub mod vsr_consensus;

@@ -326,6 +326,29 @@ impl<'a> FixWireView<'a> {
         str::from_utf8(unsafe { self.raw.get_unchecked(start..end) }).ok()
     }
 
+    /// Look up raw bytes for a tag with O(1) fast path for `11=ClOrdID` and `35=MsgType` (skips UTF-8 check).
+    #[inline]
+    pub fn get_raw(&self, tag: u32) -> Option<&'a [u8]> {
+        if tag == 11 && self.idx_cl_ord_id != u8::MAX {
+            let ts = unsafe { self.tags.get_unchecked(self.idx_cl_ord_id as usize).assume_init() };
+            let start = ts.val_start as usize;
+            return Some(unsafe { self.raw.get_unchecked(start..start + ts.val_len as usize) });
+        }
+        if tag == 35 && self.idx_msg_type != u8::MAX {
+            let ts = unsafe { self.tags.get_unchecked(self.idx_msg_type as usize).assume_init() };
+            let start = ts.val_start as usize;
+            return Some(unsafe { self.raw.get_unchecked(start..start + ts.val_len as usize) });
+        }
+        for i in 0..self.tag_count {
+            let ts = unsafe { self.tags.get_unchecked(i).assume_init() };
+            if ts.tag == tag {
+                let start = ts.val_start as usize;
+                return Some(unsafe { self.raw.get_unchecked(start..start + ts.val_len as usize) });
+            }
+        }
+        None
+    }
+
     /// Look up a tag value as `&'a str` with O(1) fast path for `11=ClOrdID` and `35=MsgType`.
     #[inline]
     pub fn get_str(&self, tag: u32) -> Option<&'a str> {
@@ -405,6 +428,61 @@ impl<'a> FixWireView<'a> {
     #[inline]
     pub fn delimiter(&self) -> u8 {
         self.delim
+    }
+
+    /// Phase D2: Zero-copy repeating group iterator (e.g. `count_tag = 555 (NoLegs)`,
+    /// `delim_tag = 600 (LegSymbol)` or `count_tag = 453 (NoPartyIDs)`, `delim_tag = 448 (PartyID)`).
+    /// Yields each group entry's delimiter value without allocating a `Vec`.
+    #[inline]
+    pub fn repeating_group_iter(&self, count_tag: u32, entry_delim_tag: u32) -> RepeatingGroupIter<'_, 'a> {
+        let mut expected = 0usize;
+        let mut start_idx = self.tag_count;
+        for i in 0..self.tag_count {
+            let ts = unsafe { self.tags.get_unchecked(i).assume_init() };
+            if ts.tag == count_tag {
+                let s = ts.val_start as usize;
+                let e = s + ts.val_len as usize;
+                expected = parse_u64_ascii(unsafe { self.raw.get_unchecked(s..e) }).unwrap_or(0) as usize;
+                start_idx = i + 1;
+                break;
+            }
+        }
+        RepeatingGroupIter {
+            view: self,
+            entry_delim_tag,
+            cursor: start_idx,
+            remaining: expected,
+        }
+    }
+}
+
+/// Zero-allocation iterator over FIX 4.4 / 5.0 repeating group entries.
+pub struct RepeatingGroupIter<'v, 'a> {
+    view: &'v FixWireView<'a>,
+    entry_delim_tag: u32,
+    cursor: usize,
+    remaining: usize,
+}
+
+impl<'v, 'a> Iterator for RepeatingGroupIter<'v, 'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        while self.cursor < self.view.tag_count {
+            let idx = self.cursor;
+            self.cursor += 1;
+            let ts = unsafe { self.view.tags.get_unchecked(idx).assume_init() };
+            if ts.tag == self.entry_delim_tag {
+                self.remaining -= 1;
+                return self.view.get_str_at(idx);
+            }
+        }
+        self.remaining = 0;
+        None
     }
 }
 
