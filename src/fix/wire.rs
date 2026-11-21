@@ -235,16 +235,12 @@ impl<'a> FixWireView<'a> {
         let body_start = second_delim + 1;
 
         if trailer_start <= 512 {
-            let mut eq_words = [0u64; 8];
-            let mut delim_words = [0u64; 8];
+            let mut eq_words = [MaybeUninit::<u64>::uninit(); 8];
+            let mut delim_words = [MaybeUninit::<u64>::uninit(); 8];
+            let eq_ptr = eq_words.as_mut_ptr() as *mut u64;
+            let delim_ptr = delim_words.as_mut_ptr() as *mut u64;
             let computed_cs = unsafe {
-                simd_fused_checksum_and_masks(
-                    base,
-                    trailer_start,
-                    delim,
-                    &mut eq_words,
-                    &mut delim_words,
-                )
+                simd_fused_checksum_and_masks(base, trailer_start, delim, eq_ptr, delim_ptr)
             };
             if computed_cs != declared_cs {
                 return Err(WireFramingError::CheckSumMismatch {
@@ -255,16 +251,48 @@ impl<'a> FixWireView<'a> {
 
             let num_words = (trailer_start + 63) >> 6;
             let mut cursor = body_start;
+            let mut d_w = cursor >> 6;
+            let mut e_w = d_w;
+            let init_shift = cursor & 63;
+            let mut d_mask = if d_w < num_words {
+                unsafe { *delim_ptr.add(d_w) & (!0u64 << init_shift) }
+            } else {
+                0
+            };
+            let mut e_mask = if e_w < num_words {
+                unsafe { *eq_ptr.add(e_w) & (!0u64 << init_shift) }
+            } else {
+                0
+            };
+
             while cursor < trailer_start {
                 if tag_count >= MAX_INLINE_TAGS - 1 {
                     return Err(WireFramingError::TooManyTags);
                 }
 
-                let delim_pos = next_bit_at_or_after(&delim_words, cursor, num_words);
+                // Register-resident 1-cycle delimiter jump (no memory loads within 64B word)
+                while d_mask == 0 {
+                    d_w += 1;
+                    if d_w >= num_words {
+                        return Err(WireFramingError::MalformedTagField);
+                    }
+                    d_mask = unsafe { *delim_ptr.add(d_w) };
+                }
+                let delim_pos = (d_w << 6) + d_mask.trailing_zeros() as usize;
+                d_mask &= d_mask - 1;
                 if delim_pos >= trailer_start {
                     return Err(WireFramingError::MalformedTagField);
                 }
-                let eq_pos = next_bit_at_or_after(&eq_words, cursor, num_words);
+
+                // Register-resident 1-cycle '=' jump
+                while e_mask == 0 {
+                    e_w += 1;
+                    if e_w >= num_words {
+                        return Err(WireFramingError::MalformedTagField);
+                    }
+                    e_mask = unsafe { *eq_ptr.add(e_w) };
+                }
+                let eq_pos = (e_w << 6) + e_mask.trailing_zeros() as usize;
                 if eq_pos <= cursor || eq_pos >= delim_pos {
                     return Err(WireFramingError::MalformedTagField);
                 }
@@ -291,6 +319,19 @@ impl<'a> FixWireView<'a> {
                 }
                 tag_count += 1;
                 cursor = delim_pos + 1;
+
+                // Advance e_mask past delim_pos (skips any '=' inside value safely)
+                let next_w = cursor >> 6;
+                if next_w == e_w {
+                    e_mask &= !0u64 << (cursor & 63);
+                } else {
+                    e_w = next_w;
+                    e_mask = if e_w < num_words {
+                        unsafe { *eq_ptr.add(e_w) & (!0u64 << (cursor & 63)) }
+                    } else {
+                        0
+                    };
+                }
             }
         } else {
             // Fallback for oversized FIX frames (> 512 bytes)
@@ -954,26 +995,6 @@ impl FixTcpDefragmenter {
     }
 }
 
-/// Gap 3 (E3): Find the lowest bit index `>= from` in an 8-word (512-bit) bitmask.
-#[inline(always)]
-fn next_bit_at_or_after(words: &[u64; 8], from: usize, num_words: usize) -> usize {
-    let mut w = from >> 6;
-    if w >= num_words {
-        return usize::MAX;
-    }
-    let mut mask = unsafe { *words.get_unchecked(w) } & (!0u64 << (from & 63));
-    loop {
-        if mask != 0 {
-            return (w << 6) + mask.trailing_zeros() as usize;
-        }
-        w += 1;
-        if w >= num_words {
-            return usize::MAX;
-        }
-        mask = unsafe { *words.get_unchecked(w) };
-    }
-}
-
 /// Gap 3 (E3): Fast unrolled ASCII FIX tag number parser (99% of FIX tags are 1–4 digits).
 #[inline(always)]
 unsafe fn parse_tag_num_fast(base: *const u8, start: usize, len: usize) -> Option<u32> {
@@ -1037,8 +1058,8 @@ unsafe fn simd_fused_checksum_and_masks(
     base: *const u8,
     len: usize,
     delim: u8,
-    eq_words: &mut [u64; 8],
-    delim_words: &mut [u64; 8],
+    eq_ptr: *mut u64,
+    delim_ptr: *mut u64,
 ) -> u8 {
     let mut offset = 0usize;
     let mut word_idx = 0usize;
@@ -1077,14 +1098,12 @@ unsafe fn simd_fused_checksum_and_masks(
                 v_sum = vaddq_u8(v_sum, vaddq_u8(vaddq_u8(a0, a1), vaddq_u8(a2, a3)));
             }
 
-            // Pack 64-byte delimiter comparison into one u64 bitmask
             let dm0 = vpaddq_u8(vandq_u8(d0, v_weights), vandq_u8(d1, v_weights));
             let dm1 = vpaddq_u8(vandq_u8(d2, v_weights), vandq_u8(d3, v_weights));
             let dm2 = vpaddq_u8(dm0, dm1);
             let dm3 = vpaddq_u8(dm2, dm2);
-            *delim_words.get_unchecked_mut(word_idx) = vgetq_lane_u64(vreinterpretq_u64_u8(dm3), 0);
+            delim_ptr.add(word_idx).write(vgetq_lane_u64(vreinterpretq_u64_u8(dm3), 0));
 
-            // Pack 64-byte '=' comparison into one u64 bitmask
             let e0 = vceqq_u8(c0, v_eq);
             let e1 = vceqq_u8(c1, v_eq);
             let e2 = vceqq_u8(c2, v_eq);
@@ -1093,13 +1112,12 @@ unsafe fn simd_fused_checksum_and_masks(
             let em1 = vpaddq_u8(vandq_u8(e2, v_weights), vandq_u8(e3, v_weights));
             let em2 = vpaddq_u8(em0, em1);
             let em3 = vpaddq_u8(em2, em2);
-            *eq_words.get_unchecked_mut(word_idx) = vgetq_lane_u64(vreinterpretq_u64_u8(em3), 0);
+            eq_ptr.add(word_idx).write(vgetq_lane_u64(vreinterpretq_u64_u8(em3), 0));
 
             offset += 64;
             word_idx += 1;
         }
 
-        // Handle remaining 16-byte chunks cleanly into the final word
         let mut rem_eq: u64 = 0;
         let mut rem_delim: u64 = 0;
         let mut bit_shift = 0u32;
@@ -1139,8 +1157,8 @@ unsafe fn simd_fused_checksum_and_masks(
             bit_shift += 1;
         }
         if bit_shift > 0 && word_idx < 8 {
-            *delim_words.get_unchecked_mut(word_idx) = rem_delim;
-            *eq_words.get_unchecked_mut(word_idx) = rem_eq;
+            delim_ptr.add(word_idx).write(rem_delim);
+            eq_ptr.add(word_idx).write(rem_eq);
         }
         return cs;
     }
@@ -1168,11 +1186,11 @@ unsafe fn simd_fused_checksum_and_masks(
             }
             let dm0 = _mm256_movemask_epi8(d0) as u32 as u64;
             let dm1 = _mm256_movemask_epi8(d1) as u32 as u64;
-            *delim_words.get_unchecked_mut(word_idx) = dm0 | (dm1 << 32);
+            delim_ptr.add(word_idx).write(dm0 | (dm1 << 32));
 
             let em0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(c0, v_eq)) as u32 as u64;
             let em1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(c1, v_eq)) as u32 as u64;
-            *eq_words.get_unchecked_mut(word_idx) = em0 | (em1 << 32);
+            eq_ptr.add(word_idx).write(em0 | (em1 << 32));
 
             offset += 64;
             word_idx += 1;
@@ -1198,8 +1216,8 @@ unsafe fn simd_fused_checksum_and_masks(
             bit_shift += 1;
         }
         if bit_shift > 0 && word_idx < 8 {
-            *delim_words.get_unchecked_mut(word_idx) = rem_delim;
-            *eq_words.get_unchecked_mut(word_idx) = rem_eq;
+            delim_ptr.add(word_idx).write(rem_delim);
+            eq_ptr.add(word_idx).write(rem_eq);
         }
         return cs;
     }
@@ -1209,6 +1227,11 @@ unsafe fn simd_fused_checksum_and_masks(
         all(target_arch = "x86_64", target_feature = "avx2")
     )))]
     {
+        let num_words = (len + 63) >> 6;
+        for w in 0..num_words {
+            delim_ptr.add(w).write(0);
+            eq_ptr.add(w).write(0);
+        }
         let mut cs: u8 = 0;
         while offset < len {
             let b = *base.add(offset);
@@ -1216,9 +1239,9 @@ unsafe fn simd_fused_checksum_and_masks(
             let w = offset >> 6;
             let bit = offset & 63;
             if b == delim {
-                *delim_words.get_unchecked_mut(w) |= 1u64 << bit;
+                *delim_ptr.add(w) |= 1u64 << bit;
             } else if b == b'=' {
-                *eq_words.get_unchecked_mut(w) |= 1u64 << bit;
+                *eq_ptr.add(w) |= 1u64 << bit;
             }
             offset += 1;
         }

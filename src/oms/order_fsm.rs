@@ -178,6 +178,66 @@ impl OrderLifecycleFsm {
         false
     }
 
+    /// Knuth Algorithm R backward-shift deletion for open-addressed linear probing:
+    /// removes `raw_key` in O(1) with ZERO tombstones and ZERO probe-chain degradation over infinite uptime!
+    #[inline]
+    fn index_remove(&mut self, raw_key: u64) {
+        let key = Self::sanitize_key(raw_key);
+        let mut idx = (key as usize) & self.index_mask;
+        let mut found = None;
+        for _ in 0..64 {
+            if !self.index[idx].occupied {
+                return;
+            }
+            if self.index[idx].key_hash == key {
+                found = Some(idx);
+                break;
+            }
+            idx = (idx + 1) & self.index_mask;
+        }
+        let Some(mut hole) = found else {
+            return;
+        };
+        self.index[hole].occupied = false;
+        let mut cur = (hole + 1) & self.index_mask;
+        while self.index[cur].occupied {
+            let home = (self.index[cur].key_hash as usize) & self.index_mask;
+            // Shift `cur` back into `hole` if `hole` lies cyclically in `[home, cur)`
+            let dist_cur = cur.wrapping_sub(home) & self.index_mask;
+            let dist_hole = hole.wrapping_sub(home) & self.index_mask;
+            if dist_hole < dist_cur {
+                self.index[hole] = self.index[cur];
+                self.index[cur].occupied = false;
+                hole = cur;
+            }
+            cur = (cur + 1) & self.index_mask;
+        }
+    }
+
+    /// Reclaim a terminal (`Filled` / `Canceled` / `Rejected`) order slot back to the slab
+    /// with O(1) backward-shift deletion (`0` heap allocations, infinite-uptime bounded memory!).
+    #[inline]
+    pub fn reclaim_terminal(&mut self, cl_ord_id_hash: u64) -> bool {
+        let Some(slot_idx) = self.index_lookup(cl_ord_id_hash) else {
+            return false;
+        };
+        let state = self.slots[slot_idx].state;
+        if !matches!(state, OrderState::Filled | OrderState::Canceled | OrderState::Rejected) {
+            return false;
+        }
+        let active_key = self.slots[slot_idx].active_cl_ord_id_hash;
+        let pending_key = self.slots[slot_idx].pending_cl_ord_id_hash;
+        if active_key != 0 {
+            self.index_remove(active_key);
+        }
+        if pending_key != 0 {
+            self.index_remove(pending_key);
+        }
+        self.slots[slot_idx] = OrderRecordSlot::default();
+        self.next_alloc_cursor = slot_idx;
+        true
+    }
+
     #[inline(always)]
     fn apply_reserved_delta(&mut self, old_reserved: u64, new_reserved: u64) -> i64 {
         let delta = (new_reserved as i64) - (old_reserved as i64);

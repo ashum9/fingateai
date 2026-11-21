@@ -257,3 +257,156 @@ impl KernelPacketDropHook for LinuxEbpfDropHook {
         }
     }
 }
+
+// =============================================================================
+// Track F (F2): Native Linux `<linux/if_xdp.h>` Zero-Copy `AF_XDP` Socket Driver
+// =============================================================================
+
+pub const AF_XDP: i32 = 44;
+pub const SOL_XDP: i32 = 283;
+pub const XDP_RX_RING: i32 = 2;
+pub const XDP_TX_RING: i32 = 3;
+pub const XDP_UMEM_REG: i32 = 4;
+pub const XDP_UMEM_FILL_RING: i32 = 5;
+pub const XDP_UMEM_COMPLETION_RING: i32 = 6;
+pub const XDP_ZEROCOPY: u16 = 1 << 2;
+pub const XDP_USE_NEED_WAKEUP: u16 = 1 << 3;
+
+/// Exact Linux `<linux/if_xdp.h>` `sockaddr_xdp` (16 bytes).
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+pub struct SockaddrXdp {
+    pub sxdp_family: u16,
+    pub sxdp_flags: u16,
+    pub sxdp_ifindex: u32,
+    pub sxdp_queue_id: u32,
+    pub sxdp_shared_umem_fd: u32,
+}
+const _: () = assert!(std::mem::size_of::<SockaddrXdp>() == 16);
+
+/// Exact Linux `<linux/if_xdp.h>` `xdp_umem_reg` (32 bytes).
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+pub struct XdpUmemReg {
+    pub addr: u64,
+    pub len: u64,
+    pub chunk_size: u32,
+    pub headroom: u32,
+    pub flags: u32,
+    pub tx_metadata_len: u32,
+}
+const _: () = assert!(std::mem::size_of::<XdpUmemReg>() == 32);
+
+/// Native Linux `AF_XDP` `XDP_ZEROCOPY` socket binding helper (zero external crates).
+pub struct AfXdpZeroCopySocket {
+    pub fd: i32,
+    pub ifindex: u32,
+    pub queue_id: u32,
+    pub zero_copy_bound: bool,
+}
+
+impl AfXdpZeroCopySocket {
+    /// Open `socket(AF_XDP, SOCK_RAW, 0)`, register `AfXdpUmem` via `XDP_UMEM_REG`,
+    /// configure RX/TX/Fill/Completion rings, and `bind()` with `XDP_ZEROCOPY` on Linux.
+    pub fn open_and_bind(ifindex: u32, queue_id: u32, umem: &AfXdpUmem, ring_size: u32) -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            extern "C" {
+                fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+                fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const std::ffi::c_void, optlen: u32) -> i32;
+                fn bind(fd: i32, addr: *const std::ffi::c_void, addrlen: u32) -> i32;
+                fn close(fd: i32) -> i32;
+            }
+            const SOCK_RAW: i32 = 3;
+            let fd = unsafe { socket(AF_XDP, SOCK_RAW, 0) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let reg = XdpUmemReg {
+                addr: umem.arena.as_slice().as_ptr() as u64,
+                len: umem.arena.as_slice().len() as u64,
+                chunk_size: umem.config.frame_size,
+                headroom: umem.config.headroom,
+                flags: 0,
+                tx_metadata_len: 0,
+            };
+            let rc_reg = unsafe {
+                setsockopt(
+                    fd,
+                    SOL_XDP,
+                    XDP_UMEM_REG,
+                    &reg as *const XdpUmemReg as *const std::ffi::c_void,
+                    std::mem::size_of::<XdpUmemReg>() as u32,
+                )
+            };
+            if rc_reg != 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe { close(fd); }
+                return Err(err);
+            }
+            for opt in [XDP_UMEM_FILL_RING, XDP_UMEM_COMPLETION_RING, XDP_RX_RING, XDP_TX_RING] {
+                let rc = unsafe {
+                    setsockopt(
+                        fd,
+                        SOL_XDP,
+                        opt,
+                        &ring_size as *const u32 as *const std::ffi::c_void,
+                        std::mem::size_of::<u32>() as u32,
+                    )
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    unsafe { close(fd); }
+                    return Err(err);
+                }
+            }
+            let sxdp = SockaddrXdp {
+                sxdp_family: AF_XDP as u16,
+                sxdp_flags: XDP_ZEROCOPY | XDP_USE_NEED_WAKEUP,
+                sxdp_ifindex: ifindex,
+                sxdp_queue_id: queue_id,
+                sxdp_shared_umem_fd: 0,
+            };
+            let rc_bind = unsafe {
+                bind(
+                    fd,
+                    &sxdp as *const SockaddrXdp as *const std::ffi::c_void,
+                    std::mem::size_of::<SockaddrXdp>() as u32,
+                )
+            };
+            if rc_bind != 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe { close(fd); }
+                return Err(err);
+            }
+            Ok(Self {
+                fd,
+                ifindex,
+                queue_id,
+                zero_copy_bound: true,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (ifindex, queue_id, umem, ring_size);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "AF_XDP XDP_ZEROCOPY requires Linux kernel >= 5.10 with native XDP NIC driver",
+            ))
+        }
+    }
+}
+
+impl Drop for AfXdpZeroCopySocket {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.fd >= 0 {
+            extern "C" {
+                fn close(fd: i32) -> i32;
+            }
+            unsafe {
+                close(self.fd);
+            }
+        }
+    }
+}

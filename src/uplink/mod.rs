@@ -7,6 +7,7 @@
 //! feeds over a secondary TCP socket for live zero-alloc reconciliation!
 
 pub mod ktls;
+pub mod testnet_bridge;
 
 use std::net::SocketAddr;
 use std::os::unix::io::AsRawFd;
