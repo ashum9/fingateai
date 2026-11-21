@@ -26,3 +26,4 @@ pub mod vopr;
 pub mod uplink;
 pub mod ffi;
 pub mod frontier;
+pub mod horizon;

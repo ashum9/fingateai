@@ -48,6 +48,15 @@ use traffic_gateway::frontier::speculative_vault::SpeculativeOrderVault;
 use traffic_gateway::frontier::superscalar_risk::{
     evaluate_risk_batch8_simd, BatchAccountState, BatchRiskLimits, SoaOrderBatch8,
 };
+use traffic_gateway::horizon::hawkes_shield::HawkesToxicFlowShield;
+use traffic_gateway::horizon::nano_policy_vm::{compile_policy_dsl, PolicyEvalContext, PolicyVerdict};
+use traffic_gateway::horizon::oblivious_vault::ObliviousTelemetryVault;
+use traffic_gateway::horizon::relativistic_guard::{
+    HybridLogicalClock, RelativisticRaceGuard, VENUE_CME_AURORA, VENUE_NASDAQ_NY4,
+};
+use traffic_gateway::horizon::threshold_quorum::{
+    shamir_reconstruct_zero_alloc, ThresholdQuorumGuard,
+};
 use traffic_gateway::shield::multiplexer::FastClOrdIdRouter;
 use traffic_gateway::shield::vsr_net::{VsrWireDatagram, VSR_MSG_PREPARE, VSR_WIRE_SIZE};
 use traffic_gateway::transport::userspace_net::UserspaceTcpConfig;
@@ -230,6 +239,12 @@ fn test_phase_d6_zero_heap_allocations_across_all_14_hot_paths() {
     let bbox_za_path = std::env::temp_dir().join(format!("fingate_za_bbox_{}.shm", std::process::id()));
     let mut bbox = BlackBoxFlightRecorder::create(&bbox_za_path).expect("create blackbox");
     let live_greek_state = *greeks.account_state(0).unwrap();
+
+    let h1_prog = compile_policy_dsl(1, "REJECT 101 IF notional > 5000000 AND entropy < 8000\nREJECT 102 IF qty > 500").unwrap();
+    let (h2_guard, h2_shares) = ThresholdQuorumGuard::provision(0x1A2B_3C4D_5E6F_7788, 3, 5, [0x42; 32]);
+    let mut h3_hawkes = HawkesToxicFlowShield::default();
+    let mut h4_rel = RelativisticRaceGuard::with_global_exchange_topology(20_000_000);
+    let mut h5_obl = ObliviousTelemetryVault::new(0x1337_CAFE);
 
     // --- Hot-path ZERO-ALLOCATION proofs ---
 
@@ -502,6 +517,59 @@ fn test_phase_d6_zero_heap_allocations_across_all_14_hot_paths() {
             bbox.record_fast(1000, 777, 58_200, 10, 0xCAFE, 38_000, -5_000, EVENT_RISK_PASS, 0, 0, 1),
             1
         );
+    });
+
+    // 25. Horizon H1: Formally Terminating NanoPolicyVm bytecode execution (0 B!)
+    assert_zero_alloc("Horizon H1: VerifiedPolicyProgram::execute", || {
+        let ctx = PolicyEvalContext {
+            price: 58_200,
+            qty: 10,
+            notional: 582_000,
+            net_delta_e4: 50_000,
+            span_worst: -10_000,
+            entropy_e4: 35_000,
+            hawkes_e4: 15_000,
+            vpin_e4: 1_000,
+        };
+        assert_eq!(h1_prog.execute(&ctx), PolicyVerdict::Allow);
+    });
+
+    // 26. Horizon H2: Asymmetric 1-of-N Trip + 3-of-5 Shamir F_(2^61-1) Reconstruct & Disarm (0 B!)
+    assert_zero_alloc("Horizon H2: ThresholdQuorumGuard trip + 3-of-5 Shamir disarm", || {
+        h2_guard.trip_emergency_halt_1_of_n();
+        let sub = [h2_shares[0], h2_shares[2], h2_shares[4]];
+        assert!(shamir_reconstruct_zero_alloc(&sub).is_some());
+        assert_eq!(h2_guard.authorize_disarm_m_of_n(&sub, 1).unwrap(), 2);
+    });
+
+    // 27. Horizon H3: Inline Hawkes Self-Exciting Point Process + VPIN Shield (0 B!)
+    assert_zero_alloc("Horizon H3: HawkesToxicFlowShield::observe_flow", || {
+        let _ = h3_hawkes.observe_flow(1_000_000_000, true, 10);
+    });
+
+    // 28. Horizon H4: Relativistic Speed-of-Light Causality + HLC + Global STP (0 B!)
+    assert_zero_alloc("Horizon H4: RelativisticRaceGuard::check_cross_venue_order", || {
+        let _ = h4_rel.check_cross_venue_order(
+            1,
+            VENUE_NASDAQ_NY4,
+            VENUE_CME_AURORA,
+            1_000_000_000,
+            1_005_000_000,
+            HybridLogicalClock::pack(1_000_000, 1),
+            true,
+            58_200,
+        );
+    });
+
+    // 29. Horizon H5: Oblivious Homomorphic Commit (F_2^61-1) + Inline epsilon-DP (0 B!)
+    assert_zero_alloc("Horizon H5: ObliviousTelemetryVault commit + verify + DP", || {
+        let c = h5_obl.commit_hidden_order(582_000);
+        assert!(ObliviousTelemetryVault::verify_aggregate_audit(
+            c,
+            h5_obl.total_exposure_sum,
+            h5_obl.total_blinding_sum,
+        ));
+        let _ = h5_obl.privatize_metric_dp(1_000_000, 1_000);
     });
 
     let _ = async_wal.shutdown_and_sync();
