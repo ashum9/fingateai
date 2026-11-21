@@ -10,6 +10,7 @@
 //! 4. `FixTcpDefragmenter`: Streaming ring/accumulator buffer that reconstructs complete
 //!    FIX frames across fragmented TCP `recv()` calls and Nagle-coalesced multi-message packets.
 
+use std::mem::MaybeUninit;
 use std::str;
 
 pub const SOH: u8 = 0x01;
@@ -38,49 +39,157 @@ pub enum WireFramingError {
     TooManyTags,
 }
 
+/// Phase C2: Zero-copy Simple Binary Encoding (SBE) Little-Endian frame view
+/// (CME iLink 3 / Binance Spot SBE compatible, zero heap allocations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SbeWireView<'a> {
+    pub block_length: u16,
+    pub template_id: u16,
+    pub schema_id: u16,
+    pub version: u16,
+    pub body: &'a [u8],
+}
+
+impl<'a> SbeWireView<'a> {
+    pub const HEADER_BYTES: usize = 8;
+
+    #[inline(always)]
+    pub fn parse(raw: &'a [u8]) -> Option<Self> {
+        if raw.len() < Self::HEADER_BYTES {
+            return None;
+        }
+        let block_length = u16::from_le_bytes([raw[0], raw[1]]);
+        let template_id = u16::from_le_bytes([raw[2], raw[3]]);
+        let schema_id = u16::from_le_bytes([raw[4], raw[5]]);
+        let version = u16::from_le_bytes([raw[6], raw[7]]);
+        if raw.len() < Self::HEADER_BYTES + (block_length as usize) {
+            return None;
+        }
+        Some(Self {
+            block_length,
+            template_id,
+            schema_id,
+            version,
+            body: &raw[Self::HEADER_BYTES..],
+        })
+    }
+
+    #[inline(always)]
+    pub fn read_u64_le(&self, offset: usize) -> Option<u64> {
+        let end = offset.checked_add(8)?;
+        if end > self.body.len() {
+            return None;
+        }
+        let slice = &self.body[offset..end];
+        Some(u64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]))
+    }
+
+    #[inline(always)]
+    pub fn read_i64_le(&self, offset: usize) -> Option<i64> {
+        self.read_u64_le(offset).map(|v| v as i64)
+    }
+}
+
 /// Zero-heap-allocation parsed view over a validated FIX wire frame (`&'a [u8]`).
-#[derive(Debug, Clone)]
+/// Uses uninitialized stack slots (`MaybeUninit<TagSlice>`) and O(1) hot-tag direct indices.
+#[derive(Clone)]
 pub struct FixWireView<'a> {
     raw: &'a [u8],
     delim: u8,
-    tags: [TagSlice; MAX_INLINE_TAGS],
+    tags: [MaybeUninit<TagSlice>; MAX_INLINE_TAGS],
     tag_count: usize,
+    idx_msg_type: u8,
+    idx_msg_seq: u8,
+    idx_cl_ord_id: u8,
     pub body_length: usize,
     pub checksum: u8,
 }
 
+impl<'a> std::fmt::Debug for FixWireView<'a> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FixWireView")
+            .field("delim", &self.delim)
+            .field("tag_count", &self.tag_count)
+            .field("body_length", &self.body_length)
+            .field("checksum", &self.checksum)
+            .finish()
+    }
+}
+
 impl<'a> FixWireView<'a> {
     /// Parse and validate a single raw FIX wire frame (`SOH` `0x01` or `'|'` delimited)
-    /// with zero heap allocations.
+    /// using SIMD-accelerated checksum + single-pass pointer tag scanning with zero heap allocations.
     #[inline]
     pub fn parse_and_validate(raw: &'a [u8]) -> Result<Self, WireFramingError> {
-        if raw.is_empty() {
+        let len = raw.len();
+        if len == 0 {
             return Err(WireFramingError::EmptyFrame);
         }
-        let delim = if raw.contains(&SOH) { SOH } else { b'|' };
 
         // 1. First tag must be 8=FIX...
-        if raw.len() < 12 || &raw[0..6] != b"8=FIX." {
+        if len < 12 || &raw[0..6] != b"8=FIX." {
             return Err(WireFramingError::MissingBeginString);
         }
-        let first_delim = memchr_byte(delim, raw, 6).ok_or(WireFramingError::MissingBeginString)?;
+
+        // O(1) delimiter detection without scanning the full buffer upfront
+        let (delim, first_delim) = if unsafe { *raw.get_unchecked(9) } == SOH
+            || unsafe { *raw.get_unchecked(9) } == b'|'
+        {
+            (unsafe { *raw.get_unchecked(9) }, 9usize)
+        } else {
+            let mut found = None;
+            let search_end = len.min(24);
+            let mut idx = 6;
+            while idx < search_end {
+                let b = unsafe { *raw.get_unchecked(idx) };
+                if b == SOH || b == b'|' {
+                    found = Some((b, idx));
+                    break;
+                }
+                idx += 1;
+            }
+            found.ok_or(WireFramingError::MissingBeginString)?
+        };
 
         // 2. Second tag must be 9=<BodyLength>
         let tag9_start = first_delim + 1;
-        if tag9_start + 2 >= raw.len() || &raw[tag9_start..tag9_start + 2] != b"9=" {
+        if tag9_start + 2 >= len || &raw[tag9_start..tag9_start + 2] != b"9=" {
             return Err(WireFramingError::MissingBodyLength);
         }
-        let second_delim =
-            memchr_byte(delim, raw, tag9_start + 2).ok_or(WireFramingError::MissingBodyLength)?;
-        let declared_body_len = parse_u64_ascii(&raw[tag9_start + 2..second_delim])
-            .ok_or(WireFramingError::InvalidBodyLengthValue)? as usize;
+        let mut cursor_9 = tag9_start + 2;
+        let mut declared_body_len: usize = 0;
+        let mut saw_digit_9 = false;
+        while cursor_9 < len {
+            let b = unsafe { *raw.get_unchecked(cursor_9) };
+            if b == delim {
+                break;
+            }
+            let d = b.wrapping_sub(b'0');
+            if d > 9 {
+                return Err(WireFramingError::InvalidBodyLengthValue);
+            }
+            declared_body_len = declared_body_len.wrapping_mul(10).wrapping_add(d as usize);
+            saw_digit_9 = true;
+            cursor_9 += 1;
+        }
+        if cursor_9 >= len {
+            return Err(WireFramingError::MissingBodyLength);
+        }
+        if !saw_digit_9 {
+            return Err(WireFramingError::InvalidBodyLengthValue);
+        }
+        let second_delim = cursor_9;
 
         // 3. Final tag must be 10=<3-digit CheckSum><delim>
-        if raw[raw.len() - 1] != delim || raw.len() < second_delim + 1 + 7 {
+        if unsafe { *raw.get_unchecked(len - 1) } != delim || len < second_delim + 1 + 7 {
             return Err(WireFramingError::MissingCheckSum);
         }
-        let trailer_start = raw.len() - 7; // "<delim>10=XYZ<delim>" -> 10=XYZ<delim> is 7 bytes
-        if raw[trailer_start - 1] != delim || &raw[trailer_start..trailer_start + 3] != b"10=" {
+        let trailer_start = len - 7;
+        if unsafe { *raw.get_unchecked(trailer_start - 1) } != delim
+            || &raw[trailer_start..trailer_start + 3] != b"10="
+        {
             return Err(WireFramingError::MissingCheckSum);
         }
 
@@ -92,22 +201,16 @@ impl<'a> FixWireView<'a> {
             });
         }
 
-        let cs_bytes = &raw[trailer_start + 3..trailer_start + 6];
-        if !cs_bytes[0].is_ascii_digit()
-            || !cs_bytes[1].is_ascii_digit()
-            || !cs_bytes[2].is_ascii_digit()
-        {
+        let c0 = unsafe { *raw.get_unchecked(trailer_start + 3) }.wrapping_sub(b'0');
+        let c1 = unsafe { *raw.get_unchecked(trailer_start + 4) }.wrapping_sub(b'0');
+        let c2 = unsafe { *raw.get_unchecked(trailer_start + 5) }.wrapping_sub(b'0');
+        if c0 > 9 || c1 > 9 || c2 > 9 {
             return Err(WireFramingError::InvalidCheckSumFormat);
         }
-        let declared_cs =
-            (cs_bytes[0] - b'0') * 100 + (cs_bytes[1] - b'0') * 10 + (cs_bytes[2] - b'0');
+        let declared_cs = c0.wrapping_mul(100).wrapping_add(c1.wrapping_mul(10)).wrapping_add(c2);
 
-        // Compute modulo-256 CheckSum across prefix [0..trailer_start], treating '|' as SOH (0x01)
-        let mut sum: u32 = 0;
-        for &b in &raw[..trailer_start] {
-            sum += if b == delim { SOH as u32 } else { b as u32 };
-        }
-        let computed_cs = (sum % 256) as u8;
+        // SIMD-accelerated modulo-256 checksum across prefix [0..trailer_start]
+        let computed_cs = simd_checksum_mod256(&raw[..trailer_start], delim);
         if computed_cs != declared_cs {
             return Err(WireFramingError::CheckSumMismatch {
                 declared: declared_cs,
@@ -115,53 +218,129 @@ impl<'a> FixWireView<'a> {
             });
         }
 
-        // 4. Scan all tags into stack-resident array
-        let mut tags = [TagSlice {
-            tag: 0,
-            val_start: 0,
-            val_len: 0,
-        }; MAX_INLINE_TAGS];
-        let mut tag_count = 0usize;
-        let mut cursor = 0usize;
+        // 4. Single-pass zero-copy tag scan across body [second_delim + 1 .. trailer_start]
+        let mut tags = [MaybeUninit::<TagSlice>::uninit(); MAX_INLINE_TAGS];
 
-        while cursor < raw.len() {
-            if tag_count >= MAX_INLINE_TAGS {
+        // Tag 0 (8=BeginString) & Tag 1 (9=BodyLength) already validated
+        tags[0].write(TagSlice {
+            tag: 8,
+            val_start: 2,
+            val_len: (first_delim - 2) as u16,
+        });
+        tags[1].write(TagSlice {
+            tag: 9,
+            val_start: (tag9_start + 2) as u16,
+            val_len: (second_delim - (tag9_start + 2)) as u16,
+        });
+        let mut tag_count = 2usize;
+        let mut idx_msg_type = u8::MAX;
+        let mut idx_msg_seq = u8::MAX;
+        let mut idx_cl_ord_id = u8::MAX;
+
+        let base = raw.as_ptr();
+        let mut cursor = second_delim + 1;
+
+        while cursor < trailer_start {
+            if tag_count >= MAX_INLINE_TAGS - 1 {
                 return Err(WireFramingError::TooManyTags);
             }
-            let eq_pos = memchr_byte(b'=', raw, cursor).ok_or(WireFramingError::MalformedTagField)?;
-            let end_pos =
-                memchr_byte(delim, raw, eq_pos + 1).ok_or(WireFramingError::MalformedTagField)?;
-            let tag_num = parse_u64_ascii(&raw[cursor..eq_pos])
-                .ok_or(WireFramingError::MalformedTagField)? as u32;
 
-            tags[tag_count] = TagSlice {
-                tag: tag_num,
-                val_start: (eq_pos + 1) as u16,
-                val_len: (end_pos - (eq_pos + 1)) as u16,
-            };
+            // Parse ASCII numeric tag inline until '=' (1 read per byte)
+            let mut tag_num: u32 = 0;
+            let tag_start = cursor;
+            while cursor < trailer_start {
+                let b = unsafe { *base.add(cursor) };
+                if b == b'=' {
+                    break;
+                }
+                let d = b.wrapping_sub(b'0');
+                if d > 9 {
+                    return Err(WireFramingError::MalformedTagField);
+                }
+                tag_num = tag_num.wrapping_mul(10).wrapping_add(d as u32);
+                cursor += 1;
+            }
+            if cursor == tag_start || cursor >= trailer_start {
+                return Err(WireFramingError::MalformedTagField);
+            }
+
+            let val_start = cursor + 1;
+            let mut end_pos = val_start;
+            // Tight scalar scan for short FIX values avoids cross-register SIMD->GPR stalls
+            // while remaining 100% bounds-safe within `trailer_start` (which ends with `delim`).
+            while end_pos < trailer_start && unsafe { *base.add(end_pos) } != delim {
+                end_pos += 1;
+            }
+            if end_pos >= trailer_start {
+                return Err(WireFramingError::MalformedTagField);
+            }
+
+            // Cache hot-tag slot indices in O(1) during single pass
+            if tag_num == 35 && idx_msg_type == u8::MAX {
+                idx_msg_type = tag_count as u8;
+            } else if tag_num == 34 && idx_msg_seq == u8::MAX {
+                idx_msg_seq = tag_count as u8;
+            } else if tag_num == 11 && idx_cl_ord_id == u8::MAX {
+                idx_cl_ord_id = tag_count as u8;
+            }
+
+            unsafe {
+                tags.get_unchecked_mut(tag_count).write(TagSlice {
+                    tag: tag_num,
+                    val_start: val_start as u16,
+                    val_len: (end_pos - val_start) as u16,
+                });
+            }
             tag_count += 1;
             cursor = end_pos + 1;
         }
+
+        // Write validated Tag 10 (CheckSum) directly without re-scanning
+        unsafe {
+            tags.get_unchecked_mut(tag_count).write(TagSlice {
+                tag: 10,
+                val_start: (trailer_start + 3) as u16,
+                val_len: 3,
+            });
+        }
+        tag_count += 1;
 
         Ok(Self {
             raw,
             delim,
             tags,
             tag_count,
+            idx_msg_type,
+            idx_msg_seq,
+            idx_cl_ord_id,
             body_length: declared_body_len,
             checksum: declared_cs,
         })
     }
 
-    /// Look up a tag value as `&'a str` in O(N_tags) linear scan over L1-cached stack slice.
+    #[inline(always)]
+    fn get_str_at(&self, idx: usize) -> Option<&'a str> {
+        let ts = unsafe { self.tags.get_unchecked(idx).assume_init() };
+        let start = ts.val_start as usize;
+        let end = start + ts.val_len as usize;
+        str::from_utf8(unsafe { self.raw.get_unchecked(start..end) }).ok()
+    }
+
+    /// Look up a tag value as `&'a str` with O(1) fast path for `11=ClOrdID` and `35=MsgType`.
     #[inline]
     pub fn get_str(&self, tag: u32) -> Option<&'a str> {
+        if tag == 11 && self.idx_cl_ord_id != u8::MAX {
+            return self.get_str_at(self.idx_cl_ord_id as usize);
+        }
+        if tag == 35 && self.idx_msg_type != u8::MAX {
+            return self.get_str_at(self.idx_msg_type as usize);
+        }
         for i in 0..self.tag_count {
-            let ts = self.tags[i];
+            let ts = unsafe { self.tags.get_unchecked(i).assume_init() };
             if ts.tag == tag {
                 let start = ts.val_start as usize;
                 let end = start + ts.val_len as usize;
-                return str::from_utf8(&self.raw[start..end]).ok();
+                return str::from_utf8(unsafe { self.raw.get_unchecked(start..end) }).ok();
             }
         }
         None
@@ -170,12 +349,18 @@ impl<'a> FixWireView<'a> {
     /// Look up an integer tag value (`34=MsgSeqNum`, `36=NewSeqNo`, `7=BeginSeqNo`, etc.).
     #[inline]
     pub fn get_u64(&self, tag: u32) -> Option<u64> {
+        if tag == 34 && self.idx_msg_seq != u8::MAX {
+            let ts = unsafe { self.tags.get_unchecked(self.idx_msg_seq as usize).assume_init() };
+            let start = ts.val_start as usize;
+            let end = start + ts.val_len as usize;
+            return parse_u64_ascii(unsafe { self.raw.get_unchecked(start..end) });
+        }
         for i in 0..self.tag_count {
-            let ts = self.tags[i];
+            let ts = unsafe { self.tags.get_unchecked(i).assume_init() };
             if ts.tag == tag {
                 let start = ts.val_start as usize;
                 let end = start + ts.val_len as usize;
-                return parse_u64_ascii(&self.raw[start..end]);
+                return parse_u64_ascii(unsafe { self.raw.get_unchecked(start..end) });
             }
         }
         None
@@ -191,14 +376,25 @@ impl<'a> FixWireView<'a> {
         })
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn msg_type(&self) -> Option<&'a str> {
-        self.get_str(35)
+        if self.idx_msg_type != u8::MAX {
+            self.get_str_at(self.idx_msg_type as usize)
+        } else {
+            None
+        }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn msg_seq_num(&self) -> Option<u64> {
-        self.get_u64(34)
+        if self.idx_msg_seq != u8::MAX {
+            let ts = unsafe { self.tags.get_unchecked(self.idx_msg_seq as usize).assume_init() };
+            let start = ts.val_start as usize;
+            let end = start + ts.val_len as usize;
+            parse_u64_ascii(unsafe { self.raw.get_unchecked(start..end) })
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -212,6 +408,214 @@ impl<'a> FixWireView<'a> {
     }
 }
 
+/// Phase C2: SIMD-accelerated modulo-256 byte sum over raw SOH wire bytes (reusable across Kill Switch & Wire Engine).
+#[inline(always)]
+pub fn simd_sum_mod256(data: &[u8]) -> u8 {
+    simd_checksum_mod256(data, SOH)
+}
+
+/// SIMD-accelerated modulo-256 checksum normalizing `delim` (`'|'` -> `SOH`).
+#[inline(always)]
+pub fn simd_checksum_mod256(data: &[u8], delim: u8) -> u8 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { neon_checksum_mod256(data, delim) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            return unsafe { avx2_checksum_mod256(data, delim) };
+        }
+        scalar_checksum_mod256(data, delim)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        scalar_checksum_mod256(data, delim)
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn scalar_checksum_mod256(data: &[u8], delim: u8) -> u8 {
+    let mut sum: u8 = 0;
+    if delim == SOH {
+        for &b in data {
+            sum = sum.wrapping_add(b);
+        }
+    } else {
+        for &b in data {
+            sum = sum.wrapping_add(if b == delim { SOH } else { b });
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_checksum_mod256(data: &[u8], delim: u8) -> u8 {
+    use core::arch::aarch64::*;
+    let len = data.len();
+    let mut ptr = data.as_ptr();
+    let end = ptr.add(len);
+    let mut acc = vdupq_n_u8(0);
+
+    if delim == SOH {
+        while ptr.add(16) <= end {
+            let chunk = vld1q_u8(ptr);
+            acc = vaddq_u8(acc, chunk);
+            ptr = ptr.add(16);
+        }
+        let mut sum = vaddvq_u8(acc);
+        while ptr < end {
+            sum = sum.wrapping_add(*ptr);
+            ptr = ptr.add(1);
+        }
+        sum
+    } else {
+        let v_delim = vdupq_n_u8(delim);
+        let v_soh = vdupq_n_u8(SOH);
+        while ptr.add(16) <= end {
+            let chunk = vld1q_u8(ptr);
+            let mask = vceqq_u8(chunk, v_delim);
+            let norm = vbslq_u8(mask, v_soh, chunk);
+            acc = vaddq_u8(acc, norm);
+            ptr = ptr.add(16);
+        }
+        let mut sum = vaddvq_u8(acc);
+        while ptr < end {
+            let b = *ptr;
+            sum = sum.wrapping_add(if b == delim { SOH } else { b });
+            ptr = ptr.add(1);
+        }
+        sum
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_checksum_mod256(data: &[u8], delim: u8) -> u8 {
+    use core::arch::x86_64::*;
+    let len = data.len();
+    let mut ptr = data.as_ptr();
+    let end = ptr.add(len);
+    let mut acc = _mm256_setzero_si256();
+    if delim == SOH {
+        while ptr.add(32) <= end {
+            let chunk = _mm256_loadu_si256(ptr as *const __m256i);
+            acc = _mm256_add_epi8(acc, chunk);
+            ptr = ptr.add(32);
+        }
+        let mut lanes = [0u8; 32];
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc);
+        let mut sum: u8 = 0;
+        for &b in &lanes {
+            sum = sum.wrapping_add(b);
+        }
+        while ptr < end {
+            sum = sum.wrapping_add(*ptr);
+            ptr = ptr.add(1);
+        }
+        sum
+    } else {
+        let v_delim = _mm256_set1_epi8(delim as i8);
+        let v_soh = _mm256_set1_epi8(SOH as i8);
+        while ptr.add(32) <= end {
+            let chunk = _mm256_loadu_si256(ptr as *const __m256i);
+            let mask = _mm256_cmpeq_epi8(chunk, v_delim);
+            let norm = _mm256_blendv_epi8(chunk, v_soh, mask);
+            acc = _mm256_add_epi8(acc, norm);
+            ptr = ptr.add(32);
+        }
+        let mut lanes = [0u8; 32];
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc);
+        let mut sum: u8 = 0;
+        for &b in &lanes {
+            sum = sum.wrapping_add(b);
+        }
+        while ptr < end {
+            let b = *ptr;
+            sum = sum.wrapping_add(if b == delim { SOH } else { b });
+            ptr = ptr.add(1);
+        }
+        sum
+    }
+}
+
+/// Phase C2: SIMD-accelerated byte scan (`NEON` on ARM64, `AVX2` on x86_64, scalar tail).
+#[inline(always)]
+pub fn simd_find_byte(needle: u8, haystack: &[u8], start: usize) -> Option<usize> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { neon_find_byte(needle, haystack, start) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            return unsafe { avx2_find_byte(needle, haystack, start) };
+        }
+        memchr_byte(needle, haystack, start)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        memchr_byte(needle, haystack, start)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_find_byte(needle: u8, haystack: &[u8], start: usize) -> Option<usize> {
+    use core::arch::aarch64::*;
+    let len = haystack.len();
+    let mut i = start;
+    let v_needle = vdupq_n_u8(needle);
+    while i + 16 <= len {
+        let chunk = vld1q_u8(haystack.as_ptr().add(i));
+        let cmp = vceqq_u8(chunk, v_needle);
+        if vmaxvq_u8(cmp) != 0 {
+            // Find exact matching lane inside this 16-byte chunk
+            let lo = vgetq_lane_u64(vreinterpretq_u64_u8(cmp), 0);
+            if lo != 0 {
+                return Some(i + (lo.trailing_zeros() >> 3) as usize);
+            }
+            let hi = vgetq_lane_u64(vreinterpretq_u64_u8(cmp), 1);
+            return Some(i + 8 + (hi.trailing_zeros() >> 3) as usize);
+        }
+        i += 16;
+    }
+    while i < len {
+        if *haystack.get_unchecked(i) == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_find_byte(needle: u8, haystack: &[u8], start: usize) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let len = haystack.len();
+    let mut i = start;
+    let v_needle = _mm256_set1_epi8(needle as i8);
+    while i + 32 <= len {
+        let chunk = _mm256_loadu_si256(haystack.as_ptr().add(i) as *const __m256i);
+        let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, v_needle)) as u32;
+        if mask != 0 {
+            return Some(i + mask.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    while i < len {
+        if *haystack.get_unchecked(i) == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn memchr_byte(needle: u8, haystack: &[u8], start: usize) -> Option<usize> {
     let mut i = start;
@@ -384,19 +788,19 @@ impl FixTcpDefragmenter {
             if self.buf.len() < 18 {
                 break;
             }
-            let delim = if self.buf.contains(&SOH) { SOH } else { b'|' };
-            // Locate trailer `<delim>10=XYZ<delim>`
+            let delim = if simd_find_byte(SOH, &self.buf, 0).is_some() { SOH } else { b'|' };
+            // Locate trailer `<delim>10=XYZ<delim>` using SIMD delimiter jumps
             let mut found_end: Option<usize> = None;
-            let mut i = 0usize;
-            while i + 8 <= self.buf.len() {
-                if self.buf[i] == delim
-                    && &self.buf[i + 1..i + 4] == b"10="
-                    && self.buf[i + 7] == delim
-                {
+            let mut search_pos = 0usize;
+            while let Some(i) = simd_find_byte(delim, &self.buf, search_pos) {
+                if i + 8 > self.buf.len() {
+                    break;
+                }
+                if &self.buf[i + 1..i + 4] == b"10=" && self.buf[i + 7] == delim {
                     found_end = Some(i + 8);
                     break;
                 }
-                i += 1;
+                search_pos = i + 1;
             }
 
             if let Some(end_idx) = found_end {

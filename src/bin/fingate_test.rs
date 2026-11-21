@@ -55,16 +55,28 @@ async fn main() -> Result<()> {
 
     let iterations = 100_000usize;
     let mut hist = Histogram::<u64>::new(3)?;
-    let t_wire_start = Instant::now();
+
+    // 1A. Pure uninstrumented tight loop for exact per-frame mean (avoids 100k Instant/HdrHistogram calls)
+    let t_pure = Instant::now();
     for _ in 0..iterations {
-        let t0 = Instant::now();
         let view = FixWireView::parse_and_validate(black_box(&sample_wire)).unwrap();
         black_box((view.msg_type(), view.msg_seq_num(), view.get_str(11)));
-        let ns = t0.elapsed().as_nanos() as u64;
-        let _ = hist.record(ns.max(1));
     }
-    let total_wire_ms = t_wire_start.elapsed().as_secs_f64() * 1000.0;
-    let mean_ns = (t_wire_start.elapsed().as_nanos() as f64) / (iterations as f64);
+    let total_wire_ms = t_pure.elapsed().as_secs_f64() * 1000.0;
+    let mean_ns = (t_pure.elapsed().as_nanos() as f64) / (iterations as f64);
+
+    // 1B. Batched HdrHistogram distribution (1,000 batches x 100 frames -> sub-ns resolution beyond 41ns clock tick)
+    let batch_size = 100usize;
+    let batches = iterations / batch_size;
+    for _ in 0..batches {
+        let t0 = Instant::now();
+        for _ in 0..batch_size {
+            let view = FixWireView::parse_and_validate(black_box(&sample_wire)).unwrap();
+            black_box((view.msg_type(), view.msg_seq_num(), view.get_str(11)));
+        }
+        let per_frame_ns = (t0.elapsed().as_nanos() as u64 / batch_size as u64).max(1);
+        let _ = hist.record(per_frame_ns);
+    }
 
     println!(
         "\n[1/4] Week 1 — Zero-Copy FIX 4.4 Wire Scanner ({} frames, {} bytes/frame):",

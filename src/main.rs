@@ -111,8 +111,59 @@ async fn main() -> anyhow::Result<()> {
         listener_addrs,
         start_time,
         cancel_token.clone(),
-        control_plane,
+        control_plane.clone(),
     );
+
+    // Phase C1: Unified lock-free Session Shield runtime mode when configured via `[global] mode = "session_shield"`
+    if config.global.mode == "session_shield" {
+        use traffic_gateway::risk::engine::{AccountRiskConfig, InstrumentRiskConfig, PreTradeRiskEngine};
+        use traffic_gateway::shield::ingress::LockFreeSessionShieldServer;
+
+        let mut risk = PreTradeRiskEngine::new();
+        risk.register_account(AccountRiskConfig {
+            account_id: "SHIELD_MAIN_ACC".to_string(),
+            trading_group_id: 1,
+            gross_credit_limit: 100_000_000_000,
+            gcra_tau_ns: 1_000,
+            gcra_burst_limit_ns: 1_000_000_000,
+        });
+        risk.register_instrument(
+            1,
+            InstrumentRiskConfig {
+                max_order_qty: 10_000,
+                max_order_notional: 1_000_000_000,
+                price_collar_bps: 1000,
+                reference_price: 95_000,
+            },
+        );
+        let shield_listen = config.global.shield_listen.clone();
+        let cp_shield = control_plane.clone();
+        let cancel_shield = cancel_token.clone();
+        tokio::spawn(async move {
+            match LockFreeSessionShieldServer::bind(
+                &shield_listen,
+                "FG-PROD",
+                risk,
+                None,
+                Some(cp_shield),
+            )
+            .await
+            {
+                Ok(server) => {
+                    tracing::info!("lock-free Session Shield listening on {}", server.local_addr);
+                    tokio::select! {
+                        _ = cancel_shield.cancelled() => server.shutdown(),
+                        res = server.run() => {
+                            if let Err(e) = res {
+                                tracing::error!("Session Shield error: {}", e);
+                            }
+                        }
+                    }
+                }
+                Err(e) => tracing::error!("failed to bind Session Shield on {}: {}", shield_listen, e),
+            }
+        });
+    }
 
     // SIGHUP handler for config hot-reload
     let pools_for_reload = pools_map.clone();

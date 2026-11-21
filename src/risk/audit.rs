@@ -4,6 +4,7 @@
 //! and risk committees, certifying that every invariant, risk threshold, and kill-switch
 //! was tested against multi-fault chaos conditions before software deployment.
 
+use crate::attestation::HardwareAttestationQuote;
 use anyhow::Result;
 use crc32fast::Hasher as Crc32Hasher;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,8 @@ pub struct ComplianceEvidencePack {
     pub invariant_results: Vec<InvariantAuditEntry>,
     pub risk_checks_verified: Vec<String>,
     pub audit_integrity_hash: String,
+    #[serde(default)]
+    pub attestation_quote: Option<HardwareAttestationQuote>,
 }
 
 impl ComplianceEvidencePack {
@@ -142,10 +145,17 @@ impl ComplianceEvidencePack {
             invariant_results: invariants,
             risk_checks_verified: risk_checks,
             audit_integrity_hash: String::new(),
+            attestation_quote: None,
         };
 
         pack.audit_integrity_hash = pack.compute_integrity_hash();
         pack
+    }
+
+    /// Phase C8: Attach a silicon-signed Hardware Attestation Quote to this compliance pack.
+    pub fn attach_hardware_attestation(&mut self, quote: HardwareAttestationQuote) {
+        self.attestation_quote = Some(quote);
+        self.audit_integrity_hash = self.compute_integrity_hash();
     }
 
     pub fn compute_integrity_hash(&self) -> String {

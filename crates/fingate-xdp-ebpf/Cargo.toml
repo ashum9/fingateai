@@ -1,0 +1,15 @@
+[package]
+name = "fingate-xdp-ebpf"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Compiled on Linux bare-metal targets via:
+#   cargo +nightly build --manifest-path crates/fingate-xdp-ebpf/Cargo.toml \
+#       --target bpfel-unknown-none -Z build-std=core --release
+[dependencies]
+aya-ebpf = "0.1"
+
+[[bin]]
+name = "fingate-xdp-ebpf"
+path = "src/main.rs"

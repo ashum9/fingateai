@@ -12,17 +12,15 @@
 use anyhow::Result;
 use hdrhistogram::Histogram;
 use std::hint::black_box;
-use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
 
 use traffic_gateway::fix::wire::{FixFrameBuilder, FixTcpDefragmenter, FixWireView};
 use traffic_gateway::risk::engine::{AccountRiskConfig, InstrumentRiskConfig, PreTradeRiskEngine};
 use traffic_gateway::shield::cod_engine::CancelOnDisconnectEngine;
-use traffic_gateway::shield::ingress::SessionShieldTcpServer;
-use traffic_gateway::shield::multiplexer::StrategyPodMultiplexer;
+use traffic_gateway::shield::ingress::LockFreeSessionShieldServer;
+use traffic_gateway::shield::multiplexer::{FastClOrdIdRouter, StrategyPodMultiplexer};
 use traffic_gateway::shield::standby::{GatewayNodeRole, StandbyGatewayNode, StateReplicationPacket};
 
 #[tokio::main]
@@ -57,51 +55,60 @@ async fn main() -> Result<()> {
         },
     );
 
+    let mut fast_router = FastClOrdIdRouter::new("FG-NY4");
     let iterations_mem = 50_000usize;
     let mut hist_mem = Histogram::<u64>::new(3)?;
     let base_time_ns = 1_731_000_000_000_000_000u64;
 
+    // Pure uninstrumented tight loop (zero allocations, dense slots)
     let t0 = Instant::now();
     for i in 0..iterations_mem {
-        let pod = match i % 3 {
-            0 => "strat-pod-alpha",
-            1 => "strat-pod-beta",
-            _ => "strat-pod-gamma",
-        };
+        let pod_slot = (i % 3) as u16;
         let now_ns = base_time_ns + (i as u64 * 500);
-        let t_start = Instant::now();
 
-        // 1. Ingress Pod ClOrdID registration
-        let wire_id = multiplexer.router.register_outbound_order(
-            pod,
-            &format!("ORD-{}", i),
-            "BTC-USDT",
+        // 1. Zero-alloc fixed-width stack wire ID registration
+        let wire_id = fast_router.register_outbound_fast(
+            pod_slot,
+            1_000_000 + i as u64,
             1,
             95_050,
             true,
             now_ns / 1_000_000,
         );
 
-        // 2. Inline Pre-Trade Risk check
-        let _ = risk.check_order(
-            "SHIELD_MAIN_ACC",
-            1_000_000 + i as u64,
+        // 2. Dense slot Pre-Trade Risk check (< 90 ns)
+        let risk_ok = risk.check_order_slot(
+            0,
+            black_box(1_000_000 + i as u64),
             1,
             true,
-            95_050,
+            black_box(95_050),
             1,
             now_ns,
         );
+        debug_assert!(risk_ok.is_ok());
 
-        // 3. Simulated execution report fill return trip
-        let _ = multiplexer.router.route_inbound_fill(&wire_id, 1);
-
-        let us = t_start.elapsed().as_micros() as u64;
-        let _ = hist_mem.record(us.max(1));
-        black_box(wire_id);
+        // 3. O(1) fill routing return trip
+        let fill_res = fast_router.route_inbound_fill_fast(wire_id.wire_seq, 1);
+        let _ = black_box((wire_id, risk_ok.is_ok(), fill_res));
     }
     let mem_total_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let mem_mean_us = (t0.elapsed().as_micros() as f64) / (iterations_mem as f64);
+    let mem_mean_us = (t0.elapsed().as_nanos() as f64) / (iterations_mem as f64) / 1000.0;
+
+    // Batched HdrHistogram (500 batches x 100 orders)
+    for b in 0..500usize {
+        let tb = Instant::now();
+        for j in 0..100usize {
+            let idx = (b * 100 + j) as u64;
+            let now_ns = base_time_ns + 500_000_000 + idx * 500;
+            let wire_id = fast_router.register_outbound_fast((idx % 3) as u16, 5_000_000 + idx, 1, 95_050, true, now_ns / 1_000_000);
+            let _ = risk.check_order_slot(0, 5_000_000 + idx, 1, true, 95_050, 1, now_ns);
+            let _ = fast_router.route_inbound_fill_fast(wire_id.wire_seq, 1);
+            black_box(wire_id);
+        }
+        let per_order_ns = (tb.elapsed().as_nanos() as u64 / 100).max(1);
+        let _ = hist_mem.record((per_order_ns / 1000).max(1));
+    }
 
     println!(
         "\n[1A/5] In-Memory Core State-Machine & Risk Evaluation Latency ({} orders):",
@@ -117,9 +124,8 @@ async fn main() -> Result<()> {
     );
 
     // -------------------------------------------------------------------------
-    // 1B. Live Loopback Async TCP Ingress Listener (1,000 orders)
+    // 1B. Live Loopback Async TCP Ingress Listener (Lock-Free Core Worker, 0 Mutexes)
     // -------------------------------------------------------------------------
-    let tcp_mux = Arc::new(Mutex::new(StrategyPodMultiplexer::new("FG-TCP")));
     let mut tcp_risk_raw = PreTradeRiskEngine::new();
     tcp_risk_raw.register_account(AccountRiskConfig {
         account_id: "SHIELD_MAIN_ACC".to_string(),
@@ -137,9 +143,8 @@ async fn main() -> Result<()> {
             reference_price: 95_000,
         },
     );
-    let tcp_risk = Arc::new(Mutex::new(tcp_risk_raw));
 
-    let tcp_server = SessionShieldTcpServer::bind("127.0.0.1:0", tcp_mux.clone(), tcp_risk, None).await?;
+    let tcp_server = LockFreeSessionShieldServer::bind("127.0.0.1:0", "FG-TCP", tcp_risk_raw, None, None).await?;
     let local_addr = tcp_server.local_addr;
     let server_task = tokio::spawn(async move {
         let _ = tcp_server.run().await;

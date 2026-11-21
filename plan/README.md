@@ -26,6 +26,16 @@ This directory contains the modular, task-by-task implementation checklists for 
 
 ---
 
+## Part C: Core Engine Upgrade & Hardware-Silicon Research (10-Phase Plan)
+
+| Plan File | Phase Track | Status | Key Deliverables & Target Metrics |
+| :--- | :--- | :---: | :--- |
+| **[`plan/c_core_upgrade_10_phases.md`](c_core_upgrade_10_phases.md)** | **Phases C1–C5: Bare-Metal Software Rust** | **DONE** | Lock-free SPSC sharding (`LockFreeSessionShieldServer`), SIMD NEON/AVX2 FIX & SBE, dense `O(1)` STP Risk (`~52 ns`), `HardwareTscClock` + `AsyncGroupCommitWal`, zero-alloc Kill Switch (`~17 µs`, byte-verified `35=F`). |
+| **[`plan/c_core_upgrade_10_phases.md`](c_core_upgrade_10_phases.md)** | **Phases C6–C7: Linux Kernel & NIC Bypass** | **DONE** | Rust `aya-ebpf` & C `libbpf` XDP Layer-5 programs, `AF_XDP` UMEM + `LinuxEbpfDropHook`, unified `WireTransport` + `DPDK` / Solarflare `ef_vi` CTPIO guard. |
+| **[`plan/c_core_upgrade_10_phases.md`](c_core_upgrade_10_phases.md)** | **Phases C8–C10: Silicon & Hardware Research** | **DONE** | Pure-Rust SHA-256/HMAC TEE Attestation Enclave (`src/attestation`), BlueField-3 128B DMA vault + dead-man COD (`src/dpu`), 64B PCIe `BAR0` Seqlock + SystemVerilog `gatekeeper.sv` + C++ ABI verified. |
+
+---
+
 ## How to Dispatch Subagents
 
 Each file is completely self-contained with:

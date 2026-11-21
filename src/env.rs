@@ -130,3 +130,93 @@ impl Env for SimEnv {
         "SIM-ENV (Deterministic Simulation)"
     }
 }
+
+/// Phase C4: Calibrated Hardware Cycle Counter Clock (`RDTSC` on x86_64 / `cntvct_el0` on ARM64).
+///
+/// Eliminates OS vDSO / kernel timer syscalls on hot-path GCRA and latency instrumentation.
+#[derive(Debug, Clone, Copy)]
+pub struct HardwareTscClock {
+    anchor_ticks: u64,
+    /// Fixed-point multiplier: `nanos = ((delta_ticks as u128 * scale_mul as u128) >> 32) as u64`.
+    scale_mul: u64,
+    freq_hz: u64,
+}
+
+impl HardwareTscClock {
+    /// Read raw CPU cycle/counter register directly without OS syscalls.
+    #[inline(always)]
+    pub fn read_raw_ticks() -> u64 {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let v: u64;
+            core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack, preserves_flags));
+            v
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::x86_64::_rdtsc()
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            0
+        }
+    }
+
+    /// Calibrate the hardware counter once at startup.
+    pub fn calibrate() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        let freq_hz: u64 = unsafe {
+            let f: u64;
+            core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f, options(nomem, nostack, preserves_flags));
+            f.max(1)
+        };
+
+        #[cfg(target_arch = "x86_64")]
+        let freq_hz: u64 = {
+            let t0 = Instant::now();
+            let c0 = Self::read_raw_ticks();
+            std::thread::sleep(Duration::from_millis(5));
+            let c1 = Self::read_raw_ticks();
+            let elapsed_ns = t0.elapsed().as_nanos().max(1);
+            let delta_cycles = c1.wrapping_sub(c0) as u128;
+            ((delta_cycles * 1_000_000_000u128) / elapsed_ns).max(1) as u64
+        };
+
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let freq_hz: u64 = 1_000_000_000;
+
+        // scale_mul = (1_000_000_000 << 32) / freq_hz
+        let scale_mul = ((1_000_000_000u128 << 32) / (freq_hz as u128)) as u64;
+        Self {
+            anchor_ticks: Self::read_raw_ticks(),
+            scale_mul,
+            freq_hz,
+        }
+    }
+
+    /// Global singleton calibrated once on first access.
+    #[inline]
+    pub fn global() -> &'static Self {
+        static GLOBAL_TSC: std::sync::OnceLock<HardwareTscClock> = std::sync::OnceLock::new();
+        GLOBAL_TSC.get_or_init(Self::calibrate)
+    }
+
+    /// Convert delta ticks to nanoseconds using single 128-bit integer multiply + shift (no division).
+    #[inline(always)]
+    pub fn ticks_to_nanos(&self, delta_ticks: u64) -> u64 {
+        (((delta_ticks as u128).wrapping_mul(self.scale_mul as u128)) >> 32) as u64
+    }
+
+    /// Monotonic nanoseconds since clock calibration anchor.
+    #[inline(always)]
+    pub fn now_nanos(&self) -> u64 {
+        let delta = Self::read_raw_ticks().wrapping_sub(self.anchor_ticks);
+        self.ticks_to_nanos(delta)
+    }
+
+    /// Calibrated hardware counter frequency in Hz.
+    #[inline]
+    pub fn freq_hz(&self) -> u64 {
+        self.freq_hz
+    }
+}

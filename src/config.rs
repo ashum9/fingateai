@@ -15,6 +15,10 @@ pub struct GlobalConfig {
     pub max_connections: usize,
     #[serde(default = "default_admin_listen")]
     pub admin_listen: String,
+    #[serde(default = "default_gateway_mode")]
+    pub mode: String,
+    #[serde(default = "default_shield_listen")]
+    pub shield_listen: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -48,6 +52,8 @@ pub struct HealthCheckConfig {
 fn default_strategy() -> String { "round_robin".to_string() }
 fn default_connect_timeout() -> u64 { 1000 }
 fn default_admin_listen() -> String { "127.0.0.1:9090".to_string() }
+fn default_gateway_mode() -> String { "l4_proxy".to_string() }
+fn default_shield_listen() -> String { "127.0.0.1:7001".to_string() }
 fn default_hc_enabled() -> bool { true }
 fn default_hc_interval() -> u64 { 2000 }
 fn default_hc_timeout() -> u64 { 500 }

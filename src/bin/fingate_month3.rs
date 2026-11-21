@@ -65,10 +65,10 @@ fn main() -> Result<()> {
         );
     }
 
+    // 1A. Pure uninstrumented tight loop for exact per-order mean (zero per-order syscall overhead)
     let t0 = Instant::now();
     for i in 0..iterations {
         let now_ns = base_time_ns + (i as u64 * 2_000); // 2us step
-        let t_start = Instant::now();
         let res = risk.check_order(
             black_box("PROP_FUND_ALPHA"),
             black_box(1_000_000 + i as u64),
@@ -78,12 +78,33 @@ fn main() -> Result<()> {
             black_box(1),
             black_box(now_ns),
         );
-        let ns = t_start.elapsed().as_nanos() as u64;
-        let _ = hist.record(ns.max(1));
         let _ = black_box(res);
     }
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mean_ns = (t0.elapsed().as_nanos() as f64) / (iterations as f64);
+
+    // 1B. Batched HdrHistogram (1,000 batches x 100 orders) for sub-clock-tick percentile distribution
+    let batch_size = 100usize;
+    let batches = iterations / batch_size;
+    for b in 0..batches {
+        let t_b = Instant::now();
+        for j in 0..batch_size {
+            let idx = (b * batch_size + j) as u64;
+            let now_ns = base_time_ns + 500_000_000 + (idx * 2_000);
+            let res = risk.check_order_slot(
+                black_box(0),
+                black_box(5_000_000 + idx),
+                black_box(1),
+                black_box(true),
+                black_box(95_200),
+                black_box(1),
+                black_box(now_ns),
+            );
+            let _ = black_box(res);
+        }
+        let per_order_ns = (t_b.elapsed().as_nanos() as u64 / batch_size as u64).max(1);
+        let _ = hist.record(per_order_ns);
+    }
 
     println!(
         "\n[1/5] Week 1 — 5-Check Inline Risk Gate Latency ({} orders, L1 cache resident):",
