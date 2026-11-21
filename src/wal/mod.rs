@@ -13,6 +13,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+pub mod io_uring_wal;
 pub mod mmap_replay;
 
 pub const WAL_MAGIC: [u8; 4] = [0x46, 0x47, 0x57, 0x4C]; // "FGWL" - FinGate Write Log
@@ -404,14 +405,14 @@ pub struct WalEnqueueSlot {
     pub payload: [u8; 192],
 }
 
-/// Phase C4: Off-Thread Group-Commit WAL Writer (`< 60–80 ns` hot-path enqueue + real batched `fdatasync`).
+/// Phase C4 / Gap 4 (E4): Off-Thread Group-Commit WAL Writer (`< 60 ns` hot-path enqueue + 65,536-slot ring + 4KB sector-aligned batch flush).
 ///
 /// Decouples the trading hot thread from physical NVMe `fdatasync` latency:
-/// - Hot thread copies the order frame into a wait-free cache-padded SPSC ring (`SpscRing<WalEnqueueSlot, 4096>`).
-/// - Dedicated pinned persistence thread (`fingate-wal-io`) drains up to 64 records per batch,
-///   appends CRC32C + hash-chained records, and issues a single amortized `fdatasync()` per batch.
+/// - Hot thread writes directly in-place into a wait-free 65,536-slot SPSC ring (`try_push_in_place`, zero redundant zero-fill).
+/// - Dedicated persistence thread (`fingate-wal-io`) drains up to 512 records per batch into a
+///   4KB-aligned `DirectIoBatchWalWriter` (`O_DIRECT`/`F_NOCACHE`) and issues a single amortized `fdatasync()`.
 pub struct AsyncGroupCommitWal {
-    tx: crate::ring::SpscProducer<WalEnqueueSlot, 4096>,
+    tx: crate::ring::SpscProducer<WalEnqueueSlot, 65536>,
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     committed_count: std::sync::Arc<std::sync::atomic::AtomicU64>,
     batches_synced: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -420,8 +421,8 @@ pub struct AsyncGroupCommitWal {
 
 impl AsyncGroupCommitWal {
     pub fn open<P: AsRef<Path>>(path: P, sync_batches_to_disk: bool) -> Result<Self> {
-        let mut wal = WriteAheadLog::open(path, SyncMode::None)?;
-        let (tx, mut rx) = crate::ring::SpscRing::<WalEnqueueSlot, 4096>::split();
+        let mut batch_writer = io_uring_wal::DirectIoBatchWalWriter::open(path, 256 * 1024)?;
+        let (tx, mut rx) = crate::ring::SpscRing::<WalEnqueueSlot, 65536>::split();
         let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let committed_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let batches_synced = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -429,53 +430,65 @@ impl AsyncGroupCommitWal {
         let run_flag = running.clone();
         let committed_worker = committed_count.clone();
         let batches_worker = batches_synced.clone();
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_worker = ready.clone();
 
+        let mut batch = Vec::with_capacity(512);
         let worker = std::thread::Builder::new()
             .name("fingate-wal-io".to_string())
             .spawn(move || -> Result<u64> {
-                let mut batch = Vec::with_capacity(64);
+                ready_worker.store(true, std::sync::atomic::Ordering::Release);
                 let mut total = 0u64;
                 loop {
                     batch.clear();
-                    let n = rx.pop_batch(&mut batch, 64);
+                    let n = rx.pop_batch(&mut batch, 512);
                     if n > 0 {
                         for slot in &batch {
                             let len = (slot.payload_len as usize).min(slot.payload.len());
-                            wal.append(slot.seq_num, slot.timestamp_ns, slot.flags, &slot.payload[..len])?;
+                            batch_writer.stage_record(
+                                slot.seq_num,
+                                slot.timestamp_ns,
+                                slot.flags,
+                                &slot.payload[..len],
+                            )?;
                             total += 1;
                         }
-                        wal.writer.flush()?;
-                        if sync_batches_to_disk {
-                            wal.file.sync_data()?;
-                        }
+                        batch_writer.flush_batch(sync_batches_to_disk)?;
                         committed_worker.store(total, std::sync::atomic::Ordering::Release);
                         batches_worker.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     } else if !run_flag.load(std::sync::atomic::Ordering::Acquire) {
-                        // Final drain check after stop signal
-                        let rem = rx.pop_batch(&mut batch, 64);
-                        if rem == 0 {
-                            break;
+                        loop {
+                            batch.clear();
+                            let rem = rx.pop_batch(&mut batch, 512);
+                            if rem == 0 {
+                                break;
+                            }
+                            for slot in &batch {
+                                let len = (slot.payload_len as usize).min(slot.payload.len());
+                                batch_writer.stage_record(
+                                    slot.seq_num,
+                                    slot.timestamp_ns,
+                                    slot.flags,
+                                    &slot.payload[..len],
+                                )?;
+                                total += 1;
+                            }
+                            batch_writer.flush_batch(sync_batches_to_disk)?;
+                            committed_worker.store(total, std::sync::atomic::Ordering::Release);
+                            batches_worker.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        for slot in &batch {
-                            let len = (slot.payload_len as usize).min(slot.payload.len());
-                            wal.append(slot.seq_num, slot.timestamp_ns, slot.flags, &slot.payload[..len])?;
-                            total += 1;
-                        }
-                        wal.writer.flush()?;
-                        if sync_batches_to_disk {
-                            wal.file.sync_data()?;
-                        }
-                        committed_worker.store(total, std::sync::atomic::Ordering::Release);
+                        break;
                     } else {
                         std::thread::yield_now();
                     }
                 }
-                wal.writer.flush()?;
-                if sync_batches_to_disk {
-                    wal.file.sync_data()?;
-                }
+                batch_writer.flush_batch(sync_batches_to_disk)?;
                 Ok(total)
             })?;
+
+        while !ready.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
 
         Ok(Self {
             tx,
@@ -486,27 +499,18 @@ impl AsyncGroupCommitWal {
         })
     }
 
-    /// Wait-free hot-path record enqueue (zero heap allocations, zero disk syscalls).
+    /// Wait-free hot-path record enqueue directly in-place (`< 60 ns`, 0 heap allocs, 0 syscalls).
     #[inline(always)]
     pub fn enqueue(&mut self, seq_num: u64, timestamp_ns: u64, flags: u16, payload: &[u8]) {
         let len = payload.len().min(192);
-        let mut buf = [0u8; 192];
-        buf[..len].copy_from_slice(&payload[..len]);
-        let mut slot = WalEnqueueSlot {
-            seq_num,
-            timestamp_ns,
-            flags,
-            payload_len: len as u16,
-            payload: buf,
-        };
-        loop {
-            match self.tx.try_push(slot) {
-                Ok(()) => return,
-                Err(s) => {
-                    slot = s;
-                    std::hint::spin_loop();
-                }
-            }
+        while !self.tx.try_push_in_place(|slot_ptr| unsafe {
+            (*slot_ptr).seq_num = seq_num;
+            (*slot_ptr).timestamp_ns = timestamp_ns;
+            (*slot_ptr).flags = flags;
+            (*slot_ptr).payload_len = len as u16;
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), (*slot_ptr).payload.as_mut_ptr(), len);
+        }) {
+            std::hint::spin_loop();
         }
     }
 

@@ -9,6 +9,7 @@
 pub mod af_xdp;
 pub mod dpdk;
 pub mod efvi;
+pub mod userspace_net;
 
 use crate::ring::{SpscConsumer, SpscProducer, SpscRing};
 

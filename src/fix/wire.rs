@@ -209,16 +209,10 @@ impl<'a> FixWireView<'a> {
         }
         let declared_cs = c0.wrapping_mul(100).wrapping_add(c1.wrapping_mul(10)).wrapping_add(c2);
 
-        // SIMD-accelerated modulo-256 checksum across prefix [0..trailer_start]
-        let computed_cs = simd_checksum_mod256(&raw[..trailer_start], delim);
-        if computed_cs != declared_cs {
-            return Err(WireFramingError::CheckSumMismatch {
-                declared: declared_cs,
-                computed: computed_cs,
-            });
-        }
-
-        // 4. Single-pass zero-copy tag scan across body [second_delim + 1 .. trailer_start]
+        // 4. Gap 3 (E3): Single-Pass Fused SIMD Checksum + Delimiter/Equals Bitmask Indexing
+        //    Computes modulo-256 CheckSum AND extracts '=' & SOH bitmasks in ONE L1 cache pass
+        //    for frames <= 512 bytes (99.99% of low-latency orders), jumping straight from tag to tag
+        //    via hardware `trailing_zeros()` without scanning value bytes!
         let mut tags = [MaybeUninit::<TagSlice>::uninit(); MAX_INLINE_TAGS];
 
         // Tag 0 (8=BeginString) & Tag 1 (9=BodyLength) already validated
@@ -238,61 +232,123 @@ impl<'a> FixWireView<'a> {
         let mut idx_cl_ord_id = u8::MAX;
 
         let base = raw.as_ptr();
-        let mut cursor = second_delim + 1;
+        let body_start = second_delim + 1;
 
-        while cursor < trailer_start {
-            if tag_count >= MAX_INLINE_TAGS - 1 {
-                return Err(WireFramingError::TooManyTags);
-            }
-
-            // Parse ASCII numeric tag inline until '=' (1 read per byte)
-            let mut tag_num: u32 = 0;
-            let tag_start = cursor;
-            while cursor < trailer_start {
-                let b = unsafe { *base.add(cursor) };
-                if b == b'=' {
-                    break;
-                }
-                let d = b.wrapping_sub(b'0');
-                if d > 9 {
-                    return Err(WireFramingError::MalformedTagField);
-                }
-                tag_num = tag_num.wrapping_mul(10).wrapping_add(d as u32);
-                cursor += 1;
-            }
-            if cursor == tag_start || cursor >= trailer_start {
-                return Err(WireFramingError::MalformedTagField);
-            }
-
-            let val_start = cursor + 1;
-            let mut end_pos = val_start;
-            // Tight scalar scan for short FIX values avoids cross-register SIMD->GPR stalls
-            // while remaining 100% bounds-safe within `trailer_start` (which ends with `delim`).
-            while end_pos < trailer_start && unsafe { *base.add(end_pos) } != delim {
-                end_pos += 1;
-            }
-            if end_pos >= trailer_start {
-                return Err(WireFramingError::MalformedTagField);
-            }
-
-            // Cache hot-tag slot indices in O(1) during single pass
-            if tag_num == 35 && idx_msg_type == u8::MAX {
-                idx_msg_type = tag_count as u8;
-            } else if tag_num == 34 && idx_msg_seq == u8::MAX {
-                idx_msg_seq = tag_count as u8;
-            } else if tag_num == 11 && idx_cl_ord_id == u8::MAX {
-                idx_cl_ord_id = tag_count as u8;
-            }
-
-            unsafe {
-                tags.get_unchecked_mut(tag_count).write(TagSlice {
-                    tag: tag_num,
-                    val_start: val_start as u16,
-                    val_len: (end_pos - val_start) as u16,
+        if trailer_start <= 512 {
+            let mut eq_words = [0u64; 8];
+            let mut delim_words = [0u64; 8];
+            let computed_cs = unsafe {
+                simd_fused_checksum_and_masks(
+                    base,
+                    trailer_start,
+                    delim,
+                    &mut eq_words,
+                    &mut delim_words,
+                )
+            };
+            if computed_cs != declared_cs {
+                return Err(WireFramingError::CheckSumMismatch {
+                    declared: declared_cs,
+                    computed: computed_cs,
                 });
             }
-            tag_count += 1;
-            cursor = end_pos + 1;
+
+            let num_words = (trailer_start + 63) >> 6;
+            let mut cursor = body_start;
+            while cursor < trailer_start {
+                if tag_count >= MAX_INLINE_TAGS - 1 {
+                    return Err(WireFramingError::TooManyTags);
+                }
+
+                let delim_pos = next_bit_at_or_after(&delim_words, cursor, num_words);
+                if delim_pos >= trailer_start {
+                    return Err(WireFramingError::MalformedTagField);
+                }
+                let eq_pos = next_bit_at_or_after(&eq_words, cursor, num_words);
+                if eq_pos <= cursor || eq_pos >= delim_pos {
+                    return Err(WireFramingError::MalformedTagField);
+                }
+
+                let tag_num = unsafe { parse_tag_num_fast(base, cursor, eq_pos - cursor) }
+                    .ok_or(WireFramingError::MalformedTagField)?;
+
+                // Cache hot-tag slot indices in O(1)
+                if tag_num == 35 && idx_msg_type == u8::MAX {
+                    idx_msg_type = tag_count as u8;
+                } else if tag_num == 34 && idx_msg_seq == u8::MAX {
+                    idx_msg_seq = tag_count as u8;
+                } else if tag_num == 11 && idx_cl_ord_id == u8::MAX {
+                    idx_cl_ord_id = tag_count as u8;
+                }
+
+                let val_start = eq_pos + 1;
+                unsafe {
+                    tags.get_unchecked_mut(tag_count).write(TagSlice {
+                        tag: tag_num,
+                        val_start: val_start as u16,
+                        val_len: (delim_pos - val_start) as u16,
+                    });
+                }
+                tag_count += 1;
+                cursor = delim_pos + 1;
+            }
+        } else {
+            // Fallback for oversized FIX frames (> 512 bytes)
+            let computed_cs = simd_checksum_mod256(&raw[..trailer_start], delim);
+            if computed_cs != declared_cs {
+                return Err(WireFramingError::CheckSumMismatch {
+                    declared: declared_cs,
+                    computed: computed_cs,
+                });
+            }
+
+            let mut cursor = body_start;
+            while cursor < trailer_start {
+                if tag_count >= MAX_INLINE_TAGS - 1 {
+                    return Err(WireFramingError::TooManyTags);
+                }
+                let mut tag_num: u32 = 0;
+                let tag_start = cursor;
+                while cursor < trailer_start {
+                    let b = unsafe { *base.add(cursor) };
+                    if b == b'=' {
+                        break;
+                    }
+                    let d = b.wrapping_sub(b'0');
+                    if d > 9 {
+                        return Err(WireFramingError::MalformedTagField);
+                    }
+                    tag_num = tag_num.wrapping_mul(10).wrapping_add(d as u32);
+                    cursor += 1;
+                }
+                if cursor == tag_start || cursor >= trailer_start {
+                    return Err(WireFramingError::MalformedTagField);
+                }
+                let val_start = cursor + 1;
+                let mut end_pos = val_start;
+                while end_pos < trailer_start && unsafe { *base.add(end_pos) } != delim {
+                    end_pos += 1;
+                }
+                if end_pos >= trailer_start {
+                    return Err(WireFramingError::MalformedTagField);
+                }
+                if tag_num == 35 && idx_msg_type == u8::MAX {
+                    idx_msg_type = tag_count as u8;
+                } else if tag_num == 34 && idx_msg_seq == u8::MAX {
+                    idx_msg_seq = tag_count as u8;
+                } else if tag_num == 11 && idx_cl_ord_id == u8::MAX {
+                    idx_cl_ord_id = tag_count as u8;
+                }
+                unsafe {
+                    tags.get_unchecked_mut(tag_count).write(TagSlice {
+                        tag: tag_num,
+                        val_start: val_start as u16,
+                        val_len: (end_pos - val_start) as u16,
+                    });
+                }
+                tag_count += 1;
+                cursor = end_pos + 1;
+            }
         }
 
         // Write validated Tag 10 (CheckSum) directly without re-scanning
@@ -895,5 +951,278 @@ impl FixTcpDefragmenter {
 
     pub fn buffered_bytes(&self) -> usize {
         self.buf.len()
+    }
+}
+
+/// Gap 3 (E3): Find the lowest bit index `>= from` in an 8-word (512-bit) bitmask.
+#[inline(always)]
+fn next_bit_at_or_after(words: &[u64; 8], from: usize, num_words: usize) -> usize {
+    let mut w = from >> 6;
+    if w >= num_words {
+        return usize::MAX;
+    }
+    let mut mask = unsafe { *words.get_unchecked(w) } & (!0u64 << (from & 63));
+    loop {
+        if mask != 0 {
+            return (w << 6) + mask.trailing_zeros() as usize;
+        }
+        w += 1;
+        if w >= num_words {
+            return usize::MAX;
+        }
+        mask = unsafe { *words.get_unchecked(w) };
+    }
+}
+
+/// Gap 3 (E3): Fast unrolled ASCII FIX tag number parser (99% of FIX tags are 1–4 digits).
+#[inline(always)]
+unsafe fn parse_tag_num_fast(base: *const u8, start: usize, len: usize) -> Option<u32> {
+    match len {
+        2 => {
+            let d0 = (*base.add(start)).wrapping_sub(b'0');
+            let d1 = (*base.add(start + 1)).wrapping_sub(b'0');
+            if d0 > 9 || d1 > 9 {
+                return None;
+            }
+            Some((d0 as u32) * 10 + (d1 as u32))
+        }
+        1 => {
+            let d0 = (*base.add(start)).wrapping_sub(b'0');
+            if d0 > 9 {
+                return None;
+            }
+            Some(d0 as u32)
+        }
+        3 => {
+            let d0 = (*base.add(start)).wrapping_sub(b'0');
+            let d1 = (*base.add(start + 1)).wrapping_sub(b'0');
+            let d2 = (*base.add(start + 2)).wrapping_sub(b'0');
+            if d0 > 9 || d1 > 9 || d2 > 9 {
+                return None;
+            }
+            Some((d0 as u32) * 100 + (d1 as u32) * 10 + (d2 as u32))
+        }
+        4 => {
+            let d0 = (*base.add(start)).wrapping_sub(b'0');
+            let d1 = (*base.add(start + 1)).wrapping_sub(b'0');
+            let d2 = (*base.add(start + 2)).wrapping_sub(b'0');
+            let d3 = (*base.add(start + 3)).wrapping_sub(b'0');
+            if d0 > 9 || d1 > 9 || d2 > 9 || d3 > 9 {
+                return None;
+            }
+            Some((d0 as u32) * 1000 + (d1 as u32) * 100 + (d2 as u32) * 10 + (d3 as u32))
+        }
+        0 => None,
+        _ => {
+            let mut acc: u32 = 0;
+            for i in 0..len {
+                let d = (*base.add(start + i)).wrapping_sub(b'0');
+                if d > 9 {
+                    return None;
+                }
+                acc = acc.wrapping_mul(10).wrapping_add(d as u32);
+            }
+            Some(acc)
+        }
+    }
+}
+
+/// Gap 3 (E3): Single-Pass Fused SIMD CheckSum + `'='` & `delim` 64-byte Bitmask Extractor.
+///
+/// Processes 64 bytes per iteration on `aarch64` NEON (`vpaddq_u8` 64-bit movemask = 1 GPR transfer!)
+/// or 32 bytes per iteration on `x86_64` AVX2, computing modulo-256 checksum AND delimiter bitmasks
+/// in ONE single L1 cache load pass!
+#[inline(always)]
+unsafe fn simd_fused_checksum_and_masks(
+    base: *const u8,
+    len: usize,
+    delim: u8,
+    eq_words: &mut [u64; 8],
+    delim_words: &mut [u64; 8],
+) -> u8 {
+    let mut offset = 0usize;
+    let mut word_idx = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        const BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let v_weights = vld1q_u8(BIT_WEIGHTS.as_ptr());
+        let v_eq = vdupq_n_u8(b'=');
+        let v_delim = vdupq_n_u8(delim);
+        let v_soh = vdupq_n_u8(SOH);
+        let mut v_sum = vdupq_n_u8(0);
+
+        while offset + 64 <= len {
+            let p = base.add(offset);
+            let c0 = vld1q_u8(p);
+            let c1 = vld1q_u8(p.add(16));
+            let c2 = vld1q_u8(p.add(32));
+            let c3 = vld1q_u8(p.add(48));
+
+            let d0 = vceqq_u8(c0, v_delim);
+            let d1 = vceqq_u8(c1, v_delim);
+            let d2 = vceqq_u8(c2, v_delim);
+            let d3 = vceqq_u8(c3, v_delim);
+
+            if delim == SOH {
+                let s01 = vaddq_u8(c0, c1);
+                let s23 = vaddq_u8(c2, c3);
+                v_sum = vaddq_u8(v_sum, vaddq_u8(s01, s23));
+            } else {
+                let a0 = vbslq_u8(d0, v_soh, c0);
+                let a1 = vbslq_u8(d1, v_soh, c1);
+                let a2 = vbslq_u8(d2, v_soh, c2);
+                let a3 = vbslq_u8(d3, v_soh, c3);
+                v_sum = vaddq_u8(v_sum, vaddq_u8(vaddq_u8(a0, a1), vaddq_u8(a2, a3)));
+            }
+
+            // Pack 64-byte delimiter comparison into one u64 bitmask
+            let dm0 = vpaddq_u8(vandq_u8(d0, v_weights), vandq_u8(d1, v_weights));
+            let dm1 = vpaddq_u8(vandq_u8(d2, v_weights), vandq_u8(d3, v_weights));
+            let dm2 = vpaddq_u8(dm0, dm1);
+            let dm3 = vpaddq_u8(dm2, dm2);
+            *delim_words.get_unchecked_mut(word_idx) = vgetq_lane_u64(vreinterpretq_u64_u8(dm3), 0);
+
+            // Pack 64-byte '=' comparison into one u64 bitmask
+            let e0 = vceqq_u8(c0, v_eq);
+            let e1 = vceqq_u8(c1, v_eq);
+            let e2 = vceqq_u8(c2, v_eq);
+            let e3 = vceqq_u8(c3, v_eq);
+            let em0 = vpaddq_u8(vandq_u8(e0, v_weights), vandq_u8(e1, v_weights));
+            let em1 = vpaddq_u8(vandq_u8(e2, v_weights), vandq_u8(e3, v_weights));
+            let em2 = vpaddq_u8(em0, em1);
+            let em3 = vpaddq_u8(em2, em2);
+            *eq_words.get_unchecked_mut(word_idx) = vgetq_lane_u64(vreinterpretq_u64_u8(em3), 0);
+
+            offset += 64;
+            word_idx += 1;
+        }
+
+        // Handle remaining 16-byte chunks cleanly into the final word
+        let mut rem_eq: u64 = 0;
+        let mut rem_delim: u64 = 0;
+        let mut bit_shift = 0u32;
+        while offset + 16 <= len {
+            let c = vld1q_u8(base.add(offset));
+            let dc = vceqq_u8(c, v_delim);
+            if delim == SOH {
+                v_sum = vaddq_u8(v_sum, c);
+            } else {
+                v_sum = vaddq_u8(v_sum, vbslq_u8(dc, v_soh, c));
+            }
+            let dm = vandq_u8(dc, v_weights);
+            let d_lo = vaddv_u8(vget_low_u8(dm)) as u64;
+            let d_hi = vaddv_u8(vget_high_u8(dm)) as u64;
+            rem_delim |= (d_lo | (d_hi << 8)) << bit_shift;
+
+            let ec = vceqq_u8(c, v_eq);
+            let em = vandq_u8(ec, v_weights);
+            let e_lo = vaddv_u8(vget_low_u8(em)) as u64;
+            let e_hi = vaddv_u8(vget_high_u8(em)) as u64;
+            rem_eq |= (e_lo | (e_hi << 8)) << bit_shift;
+
+            offset += 16;
+            bit_shift += 16;
+        }
+        let mut cs = vaddvq_u8(v_sum);
+
+        while offset < len {
+            let b = *base.add(offset);
+            cs = cs.wrapping_add(if b == delim { SOH } else { b });
+            if b == delim {
+                rem_delim |= 1u64 << bit_shift;
+            } else if b == b'=' {
+                rem_eq |= 1u64 << bit_shift;
+            }
+            offset += 1;
+            bit_shift += 1;
+        }
+        if bit_shift > 0 && word_idx < 8 {
+            *delim_words.get_unchecked_mut(word_idx) = rem_delim;
+            *eq_words.get_unchecked_mut(word_idx) = rem_eq;
+        }
+        return cs;
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        let v_eq = _mm256_set1_epi8(b'=' as i8);
+        let v_delim = _mm256_set1_epi8(delim as i8);
+        let v_soh = _mm256_set1_epi8(SOH as i8);
+        let mut v_sum = _mm256_setzero_si256();
+
+        while offset + 64 <= len {
+            let p = base.add(offset);
+            let c0 = _mm256_loadu_si256(p as *const __m256i);
+            let c1 = _mm256_loadu_si256(p.add(32) as *const __m256i);
+            let d0 = _mm256_cmpeq_epi8(c0, v_delim);
+            let d1 = _mm256_cmpeq_epi8(c1, v_delim);
+            if delim == SOH {
+                v_sum = _mm256_add_epi8(v_sum, _mm256_add_epi8(c0, c1));
+            } else {
+                let a0 = _mm256_blendv_epi8(c0, v_soh, d0);
+                let a1 = _mm256_blendv_epi8(c1, v_soh, d1);
+                v_sum = _mm256_add_epi8(v_sum, _mm256_add_epi8(a0, a1));
+            }
+            let dm0 = _mm256_movemask_epi8(d0) as u32 as u64;
+            let dm1 = _mm256_movemask_epi8(d1) as u32 as u64;
+            *delim_words.get_unchecked_mut(word_idx) = dm0 | (dm1 << 32);
+
+            let em0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(c0, v_eq)) as u32 as u64;
+            let em1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(c1, v_eq)) as u32 as u64;
+            *eq_words.get_unchecked_mut(word_idx) = em0 | (em1 << 32);
+
+            offset += 64;
+            word_idx += 1;
+        }
+        let mut cs: u8 = 0;
+        let mut lane_buf = [0u8; 32];
+        _mm256_storeu_si256(lane_buf.as_mut_ptr() as *mut __m256i, v_sum);
+        for &b in &lane_buf {
+            cs = cs.wrapping_add(b);
+        }
+        let mut rem_eq: u64 = 0;
+        let mut rem_delim: u64 = 0;
+        let mut bit_shift = 0u32;
+        while offset < len {
+            let b = *base.add(offset);
+            cs = cs.wrapping_add(if b == delim { SOH } else { b });
+            if b == delim {
+                rem_delim |= 1u64 << bit_shift;
+            } else if b == b'=' {
+                rem_eq |= 1u64 << bit_shift;
+            }
+            offset += 1;
+            bit_shift += 1;
+        }
+        if bit_shift > 0 && word_idx < 8 {
+            *delim_words.get_unchecked_mut(word_idx) = rem_delim;
+            *eq_words.get_unchecked_mut(word_idx) = rem_eq;
+        }
+        return cs;
+    }
+
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "avx2")
+    )))]
+    {
+        let mut cs: u8 = 0;
+        while offset < len {
+            let b = *base.add(offset);
+            cs = cs.wrapping_add(if b == delim { SOH } else { b });
+            let w = offset >> 6;
+            let bit = offset & 63;
+            if b == delim {
+                *delim_words.get_unchecked_mut(w) |= 1u64 << bit;
+            } else if b == b'=' {
+                *eq_words.get_unchecked_mut(w) |= 1u64 << bit;
+            }
+            offset += 1;
+        }
+        let _ = word_idx;
+        cs
     }
 }

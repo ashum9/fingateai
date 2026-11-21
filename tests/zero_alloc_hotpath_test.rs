@@ -41,6 +41,11 @@ use traffic_gateway::risk::portfolio_greeks::{
     ContractGreeks, PortfolioGreekLimits, PortfolioGreeksEngine, SpanRiskArray,
 };
 use traffic_gateway::shield::multiplexer::FastClOrdIdRouter;
+use traffic_gateway::shield::vsr_net::{VsrWireDatagram, VSR_MSG_PREPARE, VSR_WIRE_SIZE};
+use traffic_gateway::transport::userspace_net::UserspaceTcpConfig;
+use traffic_gateway::transport::SimNicTransport;
+use traffic_gateway::uplink::{KernelBypassVenueTwin, KernelBypassVenueUplink};
+use traffic_gateway::wal::AsyncGroupCommitWal;
 
 struct CountingAllocator;
 
@@ -190,6 +195,24 @@ fn test_phase_d6_zero_heap_allocations_across_all_14_hot_paths() {
     ));
     let shm_gw = MappedShmChannel::create(&shm_path, 0).expect("create SHM");
     let shm_pod = MappedShmChannel::attach(&shm_path).expect("attach SHM");
+    let mut pod_ep = shm_pod.as_pod_endpoint();
+    let mut gw_ep = shm_gw.as_gateway_endpoint();
+
+    let (gw_nic, venue_nic) = SimNicTransport::pair();
+    let kb_cfg = UserspaceTcpConfig {
+        local_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+        remote_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x02],
+        local_ip: [10, 0, 0, 1],
+        remote_ip: [10, 0, 0, 2],
+        local_port: 41000,
+        remote_port: 7001,
+    };
+    let mut kb_uplink = KernelBypassVenueUplink::new(gw_nic, kb_cfg);
+    let mut kb_venue = KernelBypassVenueTwin::new(venue_nic, kb_cfg.swap_endpoints());
+
+    let wal_za_path = std::env::temp_dir().join(format!("fingate_za_wal_{}.wal", std::process::id()));
+    let _ = std::fs::remove_file(&wal_za_path);
+    let mut async_wal = AsyncGroupCommitWal::open(&wal_za_path, false).expect("open async wal");
 
     // --- Hot-path ZERO-ALLOCATION proofs ---
 
@@ -339,5 +362,74 @@ fn test_phase_d6_zero_heap_allocations_across_all_14_hot_paths() {
         assert_eq!(v.status, VERDICT_APPROVED);
     });
 
+    // 15. Gap 2 (E2): Borrow-in-place SHM cached-cursor endpoints (0 bytes allocated!)
+    assert_zero_alloc("ShmPodEndpoint / ShmGatewayEndpoint borrow-in-place round-trip", || {
+        assert!(pod_ep.try_submit_in_place(|o| {
+            o.cl_ord_id_hash = 888;
+            o.qty = 5;
+            o.price_ticks = 95_000;
+        }));
+        let h = gw_ep.try_poll_order_in_place(|o| o.cl_ord_id_hash).unwrap();
+        assert_eq!(h, 888);
+        assert!(gw_ep.try_publish_verdict_in_place(|v| {
+            v.cl_ord_id_hash = h;
+            v.status = VERDICT_APPROVED;
+        }));
+        let st = pod_ep.wait_verdict_in_place(|v| v.status);
+        assert_eq!(st, VERDICT_APPROVED);
+    });
+
+    // 16. Gap 1 (E1): Kernel-Bypass L2/IPv4/TCP + CME iLink 3 SBE full venue round-trip (0 bytes!)
+    assert_zero_alloc("KernelBypassVenueUplink + UserspaceTcpSession + VenueTwin", || {
+        let ev = NormalizedOrderEvent {
+            cl_ord_id_hash: 999,
+            orig_cl_ord_id_hash: 0,
+            price_ticks: 95_500,
+            qty: 10,
+            algo_id_hash: 0,
+            ingress_tsc: 0,
+            account_slot: 0,
+            symbol_slot: 1,
+            pod_slot: 0,
+            side: SIDE_BUY,
+            action: 0,
+            protocol_id: 2,
+            flags: 0,
+            _pad: [0; 6],
+        };
+        assert_eq!(kb_uplink.send_order_zero_alloc(&ev).unwrap(), 94);
+        assert_eq!(kb_venue.poll_and_match_once(), 1);
+        let mut matched = false;
+        kb_uplink.poll_exec_reports(4, |rep, _| {
+            assert_eq!(rep.cl_ord_id_hash, 999);
+            matched = true;
+        });
+        assert!(matched);
+    });
+
+    // 17. Gap 4 (E4): 65,536-slot In-Place AsyncGroupCommitWal hot-path enqueue (0 bytes!)
+    assert_zero_alloc("AsyncGroupCommitWal::enqueue (65k ring in-place)", || {
+        async_wal.enqueue(1, 10_000, 0, b"8=FIX.4.4\x0135=D\x0155=BTC\x01");
+    });
+
+    // 18. Gap 5 (E5): VSR binary UDP wire datagram encode + CRC32C decode (0 bytes!)
+    assert_zero_alloc("VsrWireDatagram encode + CRC32C decode", || {
+        let mut pkt = [0u8; VSR_WIRE_SIZE];
+        let d = VsrWireDatagram {
+            msg_type: VSR_MSG_PREPARE,
+            sender_id: 0,
+            payload_len: 4,
+            view_number: 2,
+            op_number: 1,
+            payload: [0; 64],
+            entry_crc: 123,
+        };
+        d.encode(&mut pkt);
+        let dec = VsrWireDatagram::decode(&pkt).unwrap();
+        assert_eq!(dec.view_number, 2);
+    });
+
+    let _ = async_wal.shutdown_and_sync();
+    let _ = std::fs::remove_file(&wal_za_path);
     let _ = std::fs::remove_file(&shm_path);
 }

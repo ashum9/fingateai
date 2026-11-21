@@ -150,12 +150,14 @@ pub enum FpgaGateVerdict {
     DropGcraRate = 5,
 }
 
-/// Cycle-accurate behavioral twin of `hw/fpga_gatekeeper/gatekeeper.sv` (4 clock cycles @ 250 MHz = 16 ns).
+/// Cycle-accurate behavioral twin of `hw/fpga_gatekeeper/gatekeeper.sv`
+/// (`4` clock cycles: `16 ns @ 250 MHz` or `10 ns @ 400 MHz` Alveo UL3524/U50).
 pub struct FpgaEdgeGatekeeperModel {
     pub clock_cycle: u64,
     pub window_start_cycle: u64,
     pub window_ops_count: u32,
-    pub clock_period_ns: u64, // 4 ns => 250 MHz FPGA fabric
+    pub clock_period_ns: u64, // 4 ns => 250 MHz FPGA fabric (legacy field)
+    pub clock_period_ps: u64, // 4000 ps = 250 MHz; 2500 ps = 400 MHz (Alveo UL3524/U50)
 }
 
 impl FpgaEdgeGatekeeperModel {
@@ -167,6 +169,18 @@ impl FpgaEdgeGatekeeperModel {
             window_start_cycle: 0,
             window_ops_count: 0,
             clock_period_ns: 4,
+            clock_period_ps: 4_000,
+        }
+    }
+
+    /// Gap 5 (E5): 400 MHz AMD Alveo UL3524 / U50 target (`2.500 ns` period => `10.0 ns` total 4-cycle gate!).
+    pub fn new_400mhz_alveo() -> Self {
+        Self {
+            clock_cycle: 0,
+            window_start_cycle: 0,
+            window_ops_count: 0,
+            clock_period_ns: 2,
+            clock_period_ps: 2_500,
         }
     }
 
@@ -224,7 +238,7 @@ impl FpgaEdgeGatekeeperModel {
         }
 
         let latency_cycles = Self::PIPELINE_LATENCY_CYCLES;
-        let latency_ns = latency_cycles * self.clock_period_ns;
+        let latency_ns = (latency_cycles * self.clock_period_ps) / 1_000;
         (verdict, latency_cycles, latency_ns)
     }
 }

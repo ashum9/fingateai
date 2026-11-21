@@ -518,3 +518,145 @@ impl VenueUplinkSession {
         Ok(Some((verdict, dc_outcome)))
     }
 }
+
+// =============================================================================
+// Gap 1 (E1): Zero-Allocation Kernel-Bypass Venue Uplink (`WireTransport` + L2/IPv4/TCP)
+// =============================================================================
+
+use crate::protocol::sbe_ilink3::{decode_ilink3_zero_copy, encode_ilink3_new_order};
+use crate::protocol::NormalizedOrderEvent;
+use crate::transport::userspace_net::{UserspaceTcpConfig, UserspaceTcpSession};
+use crate::transport::WireTransport;
+
+/// Fixed 32-byte zero-copy binary ExecutionReport returned over kernel-bypass L2/IPv4/TCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct BinaryExecReport {
+    pub cl_ord_id_hash: u64,
+    pub exec_seq: u64,
+    pub filled_qty: u64,
+    pub fill_price: i64,
+}
+
+const _: () = assert!(std::mem::size_of::<BinaryExecReport>() == 32);
+
+impl BinaryExecReport {
+    #[inline(always)]
+    pub fn encode_into(&self, out: &mut [u8; 32]) {
+        out[0..8].copy_from_slice(&self.cl_ord_id_hash.to_le_bytes());
+        out[8..16].copy_from_slice(&self.exec_seq.to_le_bytes());
+        out[16..24].copy_from_slice(&self.filled_qty.to_le_bytes());
+        out[24..32].copy_from_slice(&self.fill_price.to_le_bytes());
+    }
+
+    #[inline(always)]
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < 32 {
+            return None;
+        }
+        Some(Self {
+            cl_ord_id_hash: u64::from_le_bytes(raw[0..8].try_into().ok()?),
+            exec_seq: u64::from_le_bytes(raw[8..16].try_into().ok()?),
+            filled_qty: u64::from_le_bytes(raw[16..24].try_into().ok()?),
+            fill_price: i64::from_le_bytes(raw[24..32].try_into().ok()?),
+        })
+    }
+}
+
+/// Zero-allocation Kernel-Bypass Venue Uplink running directly over `WireTransport`
+/// (`AF_XDP` / `DPDK` / Solarflare `ef_vi` CTPIO / `SimNicTransport`) + userspace L2/IPv4/TCP!
+pub struct KernelBypassVenueUplink<T: WireTransport> {
+    pub tcp: UserspaceTcpSession<T>,
+    pub orders_sent: u64,
+    pub fills_received: u64,
+}
+
+impl<T: WireTransport> KernelBypassVenueUplink<T> {
+    pub fn new(transport: T, config: UserspaceTcpConfig) -> Self {
+        Self {
+            tcp: UserspaceTcpSession::new(transport, config),
+            orders_sent: 0,
+            fills_received: 0,
+        }
+    }
+
+    /// Encode `NormalizedOrderEvent` as 40B CME iLink 3 SBE, wrap in Ethernet+IPv4+TCP,
+    /// and transmit inline via `WireTransport::tx_frame_inline` (**0 heap allocs, 0 syscalls**).
+    #[inline]
+    pub fn send_order_zero_alloc(&mut self, order: &NormalizedOrderEvent) -> Result<usize, &'static str> {
+        let mut sbe_buf = [0u8; 40];
+        encode_ilink3_new_order(
+            order.cl_ord_id_hash,
+            order.symbol_slot as u32,
+            order.side == SIDE_BUY,
+            order.qty as u32,
+            order.price_ticks,
+            &mut sbe_buf,
+        );
+        self.orders_sent += 1;
+        self.tcp.send_payload_inline(&sbe_buf)
+    }
+
+    /// Poll inbound binary `ExecutionReport` frames straight from `WireTransport` RX ring (`0` allocs).
+    #[inline]
+    pub fn poll_exec_reports<F: FnMut(BinaryExecReport, u64)>(&mut self, max_burst: usize, mut on_exec: F) -> usize {
+        let mut count = 0usize;
+        self.tcp.poll_payload_burst(max_burst, |payload, tsc| {
+            if let Some(rep) = BinaryExecReport::decode(payload) {
+                count += 1;
+                on_exec(rep, tsc);
+            }
+        });
+        self.fills_received += count as u64;
+        count
+    }
+}
+
+/// Matching venue-side kernel-bypass endpoint consuming real Ethernet+IPv4+TCP+SBE frames
+/// and emitting real Ethernet+IPv4+TCP `BinaryExecReport` replies (`0` allocs).
+pub struct KernelBypassVenueTwin<T: WireTransport> {
+    pub tcp: UserspaceTcpSession<T>,
+    next_exec_seq: u64,
+}
+
+impl<T: WireTransport> KernelBypassVenueTwin<T> {
+    pub fn new(transport: T, config: UserspaceTcpConfig) -> Self {
+        Self {
+            tcp: UserspaceTcpSession::new(transport, config),
+            next_exec_seq: 1,
+        }
+    }
+
+    #[inline]
+    pub fn poll_and_match_once(&mut self) -> usize {
+        let mut replies: [BinaryExecReport; 16] = [BinaryExecReport {
+            cl_ord_id_hash: 0,
+            exec_seq: 0,
+            filled_qty: 0,
+            fill_price: 0,
+        }; 16];
+        let mut n = 0usize;
+        let mut seq = self.next_exec_seq;
+        self.tcp.poll_payload_burst(16, |payload, _tsc| {
+            if n < 16 {
+                if let Some(ev) = decode_ilink3_zero_copy(payload, 0, 0, 0) {
+                    replies[n] = BinaryExecReport {
+                        cl_ord_id_hash: ev.cl_ord_id_hash,
+                        exec_seq: seq,
+                        filled_qty: ev.qty,
+                        fill_price: ev.price_ticks,
+                    };
+                    seq += 1;
+                    n += 1;
+                }
+            }
+        });
+        self.next_exec_seq = seq;
+        let mut out_buf = [0u8; 32];
+        for rep in &replies[..n] {
+            rep.encode_into(&mut out_buf);
+            let _ = self.tcp.send_payload_inline(&out_buf);
+        }
+        n
+    }
+}

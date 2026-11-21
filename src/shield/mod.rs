@@ -10,3 +10,4 @@ pub mod ingress;
 pub mod multiplexer;
 pub mod standby;
 pub mod vsr_consensus;
+pub mod vsr_net;

@@ -116,6 +116,28 @@ impl<T, const N: usize> SpscProducer<T, N> {
         Ok(())
     }
 
+    /// Gap 4 (E4): Zero-intermediate-copy in-place producer write directly into the ring slot.
+    #[inline(always)]
+    pub fn try_push_in_place<F: FnOnce(*mut T)>(&mut self, writer: F) -> bool {
+        let tail = self.ring.tail.value.load(Ordering::Relaxed);
+        let next_tail = tail.wrapping_add(1);
+        let mask = N - 1;
+
+        if next_tail.wrapping_sub(self.cached_head) > N - 1 {
+            self.cached_head = self.ring.head.value.load(Ordering::Acquire);
+            if next_tail.wrapping_sub(self.cached_head) > N - 1 {
+                return false;
+            }
+        }
+
+        unsafe {
+            let slot_ptr = (*self.ring.buffer[tail & mask].get()).as_mut_ptr();
+            writer(slot_ptr);
+        }
+        self.ring.tail.value.store(next_tail, Ordering::Release);
+        true
+    }
+
     #[inline(always)]
     pub fn len(&self) -> usize {
         let tail = self.ring.tail.value.load(Ordering::Relaxed);
