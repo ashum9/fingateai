@@ -190,7 +190,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Pure-Rust RFC-6234 SHA-256 (verified against NIST test vectors, zero external crates).
+/// Pure-Rust zero-allocation RFC-6234 SHA-256 (verified against NIST test vectors, 0 heap allocs).
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -208,17 +208,9 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
 
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0x00);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 64];
-    for chunk in padded.chunks_exact(64) {
+    #[inline(always)]
+    fn compress(h: &mut [u32; 8], chunk: &[u8]) {
+        let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
                 chunk[i * 4],
@@ -233,7 +225,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -264,6 +256,23 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         h[5] = h[5].wrapping_add(f);
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
+    }
+
+    let chunks = data.chunks_exact(64);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        compress(&mut h, chunk);
+    }
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total_tail = if rem.len() < 56 { 64 } else { 128 };
+    tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut h, &tail[..64]);
+    if total_tail == 128 {
+        compress(&mut h, &tail[64..128]);
     }
 
     let mut out = [0u8; 32];

@@ -40,6 +40,14 @@ use traffic_gateway::risk::engine::{AccountRiskConfig, InstrumentRiskConfig, Pre
 use traffic_gateway::risk::portfolio_greeks::{
     ContractGreeks, PortfolioGreekLimits, PortfolioGreeksEngine, SpanRiskArray,
 };
+use traffic_gateway::frontier::entropy_sentinel::OrderFlowEntropySentinel;
+use traffic_gateway::frontier::flight_recorder::{BlackBoxFlightRecorder, EVENT_RISK_PASS};
+use traffic_gateway::frontier::merkle_proof::InlineMerkleProofEngine;
+use traffic_gateway::frontier::shadow_fork::ShadowForkEngine;
+use traffic_gateway::frontier::speculative_vault::SpeculativeOrderVault;
+use traffic_gateway::frontier::superscalar_risk::{
+    evaluate_risk_batch8_simd, BatchAccountState, BatchRiskLimits, SoaOrderBatch8,
+};
 use traffic_gateway::shield::multiplexer::FastClOrdIdRouter;
 use traffic_gateway::shield::vsr_net::{VsrWireDatagram, VSR_MSG_PREPARE, VSR_WIRE_SIZE};
 use traffic_gateway::transport::userspace_net::UserspaceTcpConfig;
@@ -213,6 +221,15 @@ fn test_phase_d6_zero_heap_allocations_across_all_14_hot_paths() {
     let wal_za_path = std::env::temp_dir().join(format!("fingate_za_wal_{}.wal", std::process::id()));
     let _ = std::fs::remove_file(&wal_za_path);
     let mut async_wal = AsyncGroupCommitWal::open(&wal_za_path, false).expect("open async wal");
+
+    let (mut spec_tx_nic, _spec_rx_nic) = SimNicTransport::pair();
+    let mut spec_vault = SpeculativeOrderVault::new(4);
+    spec_vault.arm_template(0, kb_cfg, 77, true, 58_000, 10, 100, 50_000, 70_000, 500_000_000);
+    let mut sentinel = OrderFlowEntropySentinel::default();
+    let mut merkle = InlineMerkleProofEngine::new(0xCAFE_BABE);
+    let bbox_za_path = std::env::temp_dir().join(format!("fingate_za_bbox_{}.shm", std::process::id()));
+    let mut bbox = BlackBoxFlightRecorder::create(&bbox_za_path).expect("create blackbox");
+    let live_greek_state = *greeks.account_state(0).unwrap();
 
     // --- Hot-path ZERO-ALLOCATION proofs ---
 
@@ -429,7 +446,66 @@ fn test_phase_d6_zero_heap_allocations_across_all_14_hot_paths() {
         assert_eq!(dec.view_number, 2);
     });
 
+    // 19. Frontier G1: Speculative Order Vault trigger-to-wire with RFC 1624 incremental checksum (0 B!)
+    assert_zero_alloc("Frontier G1: SpeculativeOrderVault::trigger_and_emit", || {
+        assert_eq!(
+            spec_vault.trigger_and_emit(0, 12345, 58_250, 15, &mut spec_tx_nic).unwrap(),
+            94
+        );
+    });
+
+    // 20. Frontier G2: SIMD 8-Way Super-Scalar Batch Risk + Prefix-Sum Credit & Delta (0 B!)
+    assert_zero_alloc("Frontier G2: evaluate_risk_batch8_simd", || {
+        let batch = SoaOrderBatch8 {
+            prices: [58_200; 8],
+            qtys: [10; 8],
+            signed_deltas_e4: [5_000; 8],
+        };
+        let lim = BatchRiskLimits {
+            max_order_qty: 100,
+            max_order_notional: 50_000_000,
+            collar_min: 50_000,
+            collar_max: 70_000,
+            max_abs_delta_e4: 50_000_000,
+        };
+        let mut st = BatchAccountState {
+            remaining_credit: 50_000_000,
+            net_delta_e4: 0,
+        };
+        let v = evaluate_risk_batch8_simd(&batch, &lim, &mut st);
+        assert_eq!(v.approved_mask, 0xFF);
+    });
+
+    // 21. Frontier G3: Inline O(1) Shannon Entropy + Oscillation + Spoofing Sentinel (0 B!)
+    assert_zero_alloc("Frontier G3: OrderFlowEntropySentinel::observe_order", || {
+        let _ = sentinel.observe_order(58_200, 10, 1, false);
+    });
+
+    // 22. Frontier G4: Inline Proof-Carrying Order Commit + SHA-256 Merkle Seal + O(log N) Verify (0 B!)
+    assert_zero_alloc("Frontier G4: InlineMerkleProofEngine commit + seal + verify", || {
+        let (idx, _tag) = merkle.commit_order_inline(1000, 777, 58_200, 10, 10_000_000, -5_000, 0, 0xFF, 0);
+        let root = merkle.seal_current_block();
+        let leaf = *merkle.get_leaf(idx).unwrap();
+        let proof = merkle.generate_inclusion_proof(idx).unwrap();
+        assert!(InlineMerkleProofEngine::verify_inclusion_proof(&leaf, &proof, &root));
+    });
+
+    // 23. Frontier G5: Live Shadow-Fork 6-Shockwave Flash-Crash Counterfactual (0 B!)
+    assert_zero_alloc("Frontier G5: ShadowForkEngine::evaluate_live_counterfactuals", || {
+        let rep = ShadowForkEngine::evaluate_live_counterfactuals(&live_greek_state, 58_200, 500_000);
+        assert!(rep.survives_all_shocks);
+    });
+
+    // 24. Frontier G6: Crash-Surviving MAP_SHARED 64B Black-Box Flight Recorder (0 B!)
+    assert_zero_alloc("Frontier G6: BlackBoxFlightRecorder::record_fast", || {
+        assert_eq!(
+            bbox.record_fast(1000, 777, 58_200, 10, 0xCAFE, 38_000, -5_000, EVENT_RISK_PASS, 0, 0, 1),
+            1
+        );
+    });
+
     let _ = async_wal.shutdown_and_sync();
     let _ = std::fs::remove_file(&wal_za_path);
+    let _ = std::fs::remove_file(&bbox_za_path);
     let _ = std::fs::remove_file(&shm_path);
 }

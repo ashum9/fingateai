@@ -25,3 +25,4 @@ pub mod oms;
 pub mod vopr;
 pub mod uplink;
 pub mod ffi;
+pub mod frontier;
