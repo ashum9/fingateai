@@ -20,10 +20,11 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use traffic_gateway::attestation::{hmac_sha256, sha256};
 use traffic_gateway::fix::wire::{FixFrameBuilder, FixWireView};
 use traffic_gateway::hw_sync::bar0::{FpgaBar0Registers, FpgaEdgeGatekeeperModel};
 use traffic_gateway::ipc::shm_channel::{
-    MappedShmChannel, ShmOrderVerdict, VERDICT_APPROVED,
+    FastStampedShmChannel, MappedShmChannel, ShmOrderVerdict, VERDICT_APPROVED,
 };
 use traffic_gateway::killswitch::layers::KillSwitchEngine;
 use traffic_gateway::oms::order_fsm::OrderLifecycleFsm;
@@ -59,6 +60,7 @@ use traffic_gateway::horizon::threshold_quorum::{
 };
 use traffic_gateway::shield::multiplexer::FastClOrdIdRouter;
 use traffic_gateway::shield::vsr_net::{VsrWireDatagram, VSR_MSG_PREPARE, VSR_WIRE_SIZE};
+use traffic_gateway::singularity::UnifiedSingularityEngine;
 use traffic_gateway::transport::userspace_net::UserspaceTcpConfig;
 use traffic_gateway::transport::SimNicTransport;
 use traffic_gateway::uplink::{KernelBypassVenueTwin, KernelBypassVenueUplink};
@@ -245,6 +247,27 @@ fn test_phase_d6_zero_heap_allocations_across_all_14_hot_paths() {
     let mut h3_hawkes = HawkesToxicFlowShield::default();
     let mut h4_rel = RelativisticRaceGuard::with_global_exchange_topology(20_000_000);
     let mut h5_obl = ObliviousTelemetryVault::new(0x1337_CAFE);
+
+    let stamped_path =
+        std::env::temp_dir().join(format!("fingate_za_stamped_{}.shm", std::process::id()));
+    let stamped_gw = FastStampedShmChannel::create(&stamped_path, 0).expect("stamped shm create");
+    let stamped_pod = FastStampedShmChannel::open(&stamped_path).expect("stamped shm open");
+    let mut stamped_pod_ep = stamped_pod.pod_endpoint();
+    let mut stamped_gw_ep = stamped_gw.gateway_endpoint();
+
+    let sing_wal_path =
+        std::env::temp_dir().join(format!("fingate_za_sing_wal_{}.wal", std::process::id()));
+    let sing_bb_path =
+        std::env::temp_dir().join(format!("fingate_za_sing_bb_{}.shm", std::process::id()));
+    let _ = std::fs::remove_file(&sing_wal_path);
+    let _ = std::fs::remove_file(&sing_bb_path);
+    let (mut sing_engine, _sing_shares) = UnifiedSingularityEngine::initialize(
+        &sing_wal_path,
+        &sing_bb_path,
+        0x1A2B_3C4D_5E6F_7788,
+        "REJECT 101 IF notional > 5000000000\nREJECT 102 IF qty > 50000",
+    )
+    .expect("init singularity");
 
     // --- Hot-path ZERO-ALLOCATION proofs ---
 
@@ -572,7 +595,83 @@ fn test_phase_d6_zero_heap_allocations_across_all_14_hot_paths() {
         let _ = h5_obl.privatize_metric_dp(1_000_000, 1_000);
     });
 
+    // 30. Track I1: Hardware Silicon SHA-256 + Streaming HMAC-SHA256 (0 B!)
+    assert_zero_alloc("Singularity I1: HW SHA-256 + Streaming HMAC-SHA256", || {
+        let h = sha256(&fix_wire);
+        let mac = hmac_sha256(&h, &fix_wire);
+        assert_ne!(mac, [0u8; 32]);
+    });
+
+    // 31. Track I3: Post-Quantum SIMD Ajtai-SIS Lattice Homomorphic Commitment + Verify (0 B!)
+    assert_zero_alloc("Singularity I3: Post-Quantum Lattice Homomorphic Commit + SIS Verify", || {
+        let lc = h5_obl.commit_hidden_order_lattice(582_000);
+        assert!(ObliviousTelemetryVault::verify_lattice_aggregate_audit(
+            lc,
+            h5_obl.lattice_exposure_sum,
+            h5_obl.lattice_blinding_sum,
+            1u64 << 24,
+        ));
+    });
+
+    // 32. Track I5: SWAR 8-Digit Fused Single-Pass FIX 4.4 Order Extractor (0 B!)
+    assert_zero_alloc("Singularity I5: FixWireView::parse_order_fused_swar", || {
+        let fast = FixWireView::parse_order_fused_swar(&fix_wire).unwrap();
+        assert_eq!(fast.order_qty, 10);
+    });
+
+    // 33. Track I6: 128B Single-MESI Sequence-Stamped SHM Ring Round-Trip (0 B!)
+    assert_zero_alloc("Singularity I6: FastStampedShmChannel 128B Single-MESI Round-Trip", || {
+        assert!(stamped_pod_ep.try_publish_order_in_place(|o| {
+            o.cl_ord_id_hash = 4242;
+            o.qty = 25;
+            o.price_ticks = 58_200;
+        }));
+        let h = stamped_gw_ep
+            .try_poll_order_in_place(|o| o.cl_ord_id_hash)
+            .unwrap();
+        assert_eq!(h, 4242);
+        assert!(stamped_gw_ep.try_publish_verdict_in_place(|v| {
+            v.cl_ord_id_hash = h;
+            v.status = VERDICT_APPROVED;
+        }));
+        let st = stamped_pod_ep.wait_verdict_in_place(|v| v.status);
+        assert_eq!(st, VERDICT_APPROVED);
+    });
+
+    // 34. Track I8: Full 12-Stage UnifiedSingularityEngine End-to-End Inline Order (0 B!)
+    assert_zero_alloc("Singularity I8: UnifiedSingularityEngine 12-Stage Inline Order", || {
+        let ord = NormalizedOrderEvent {
+            cl_ord_id_hash: 99_001,
+            orig_cl_ord_id_hash: 0,
+            price_ticks: 58_200,
+            qty: 10,
+            algo_id_hash: 1,
+            ingress_tsc: 1_005_000_000,
+            account_slot: 0,
+            symbol_slot: 1,
+            pod_slot: 0,
+            side: SIDE_BUY,
+            action: 0,
+            protocol_id: 2,
+            flags: 0,
+            _pad: [0; 6],
+        };
+        let dec = sing_engine.process_order_inline(
+            &ord,
+            1_000_000_000,
+            1_005_000_000,
+            HybridLogicalClock::pack(1_000_000, 1),
+            true,
+        );
+        assert!(dec.approved);
+        sing_engine.on_order_completed_and_reclaim(99_001, 10, 0, 1, true);
+    });
+
+    let _ = sing_engine.wal.shutdown_and_sync();
     let _ = async_wal.shutdown_and_sync();
+    let _ = std::fs::remove_file(&sing_wal_path);
+    let _ = std::fs::remove_file(&sing_bb_path);
+    let _ = std::fs::remove_file(&stamped_path);
     let _ = std::fs::remove_file(&wal_za_path);
     let _ = std::fs::remove_file(&bbox_za_path);
     let _ = std::fs::remove_file(&shm_path);

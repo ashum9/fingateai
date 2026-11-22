@@ -51,8 +51,10 @@ extern "C" {
 
 #ifdef __cplusplus
 #define FINGATE_ALIGN64 alignas(64)
+#define FINGATE_ALIGN128 alignas(128)
 #else
 #define FINGATE_ALIGN64 _Alignas(64)
+#define FINGATE_ALIGN128 _Alignas(128)
 #endif
 
 typedef struct fingate_order_event {
@@ -126,14 +128,61 @@ _Static_assert(sizeof(fingate_shm_layout_t) == 33088, "ShmChannelLayout must be 
 #endif
 
 typedef struct FinGateShmHandle FinGateShmHandle;
+typedef struct FinGateStampedShmHandle FinGateStampedShmHandle;
+
+/* Track I6: 128B Single-MESI Sequence-Stamped SHM Ring (`FGSHM002`) */
+#define FINGATE_STAMPED_SHM_MAGIC "FGSHM002"
+
+typedef struct fingate_stamped_req_slot {
+    FINGATE_ALIGN128 uint64_t seq_stamp;
+    uint8_t _pad[56];
+    fingate_order_event_t payload;
+} fingate_stamped_req_slot_t;
+
+typedef struct fingate_stamped_resp_slot {
+    FINGATE_ALIGN128 uint64_t seq_stamp;
+    uint8_t _pad[56];
+    fingate_order_verdict_t payload;
+} fingate_stamped_resp_slot_t;
+
+typedef struct fingate_stamped_shm_layout {
+    FINGATE_ALIGN128 uint8_t magic[8];
+    uint32_t version;
+    uint32_t ring_capacity;
+    uint16_t pod_slot;
+    uint16_t _pad0;
+    uint32_t pod_pid;
+    uint32_t gateway_pid;
+    uint32_t gateway_kill_flag;
+    uint64_t pod_heartbeat_tsc;
+    uint8_t  _pad_hdr[88];
+    FINGATE_ALIGN128 uint64_t req_head;
+    uint8_t  _pad_req_head[120];
+    FINGATE_ALIGN128 uint64_t resp_head;
+    uint8_t  _pad_resp_head[120];
+    fingate_stamped_req_slot_t  req_slots[FINGATE_SHM_RING_CAP];
+    fingate_stamped_resp_slot_t resp_slots[FINGATE_SHM_RING_CAP];
+} fingate_stamped_shm_layout_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(fingate_stamped_req_slot_t) == 128, "StampedReqSlot must be 128 bytes");
+_Static_assert(sizeof(fingate_stamped_resp_slot_t) == 128, "StampedRespSlot must be 128 bytes");
+_Static_assert(offsetof(fingate_stamped_shm_layout_t, req_head) == 128, "stamped req_head offset must be 128");
+_Static_assert(offsetof(fingate_stamped_shm_layout_t, resp_head) == 256, "stamped resp_head offset must be 256");
+_Static_assert(offsetof(fingate_stamped_shm_layout_t, req_slots) == 384, "stamped req_slots offset must be 384");
+#endif
 
 uint32_t fingate_abi_version(void);
+int fingate_sha256_hw_accelerated(void);
 FinGateShmHandle *fingate_shm_connect(const char *path);
 FinGateShmHandle *fingate_shm_create(const char *path, uint16_t pod_slot);
 int fingate_shm_submit_order(FinGateShmHandle *handle, const fingate_order_event_t *order);
 int fingate_shm_poll_verdict(FinGateShmHandle *handle, fingate_order_verdict_t *out_verdict);
 void fingate_shm_pulse_heartbeat(FinGateShmHandle *handle, uint64_t tsc_ns);
 void fingate_shm_close(FinGateShmHandle *handle);
+FinGateStampedShmHandle *fingate_stamped_shm_create(const char *path, uint16_t pod_slot);
+FinGateStampedShmHandle *fingate_stamped_shm_open(const char *path);
+void fingate_stamped_shm_close(FinGateStampedShmHandle *handle);
 
 #ifdef __cplusplus
 }

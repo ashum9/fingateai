@@ -52,34 +52,41 @@ pub struct FsmTransition {
     pub race_absorbed: bool,
 }
 
-/// Cache-line-aligned fixed OMS order slot (`0` heap strings, `0` pointers).
+/// Track I7: Exact 64-byte Single-Cache-Line hot OMS order slot (`0` heap strings, `0` pointers).
+/// Cold `35=G` replace fields (`OrderPendingExt`) live in a parallel cold slab, doubling L1/L2 cache density!
 #[derive(Debug, Clone, Copy)]
-#[repr(align(64))]
+#[repr(C, align(64))]
 pub struct OrderRecordSlot {
-    pub active_cl_ord_id_hash: u64,
-    pub pending_cl_ord_id_hash: u64,
-    pub working_qty: u64,
-    pub working_price: i64,
-    pub pending_qty: u64,
-    pub pending_price: i64,
-    pub cum_qty: u64,
-    pub leaves_qty: u64,
-    pub reserved_exposure_qty: u64,
-    pub account_slot: u16,
-    pub symbol_slot: u16,
-    pub is_buy: bool,
-    pub state: OrderState,
+    pub active_cl_ord_id_hash: u64, // 0..8
+    pub working_qty: u64,           // 8..16
+    pub working_price: i64,         // 16..24
+    pub cum_qty: u64,               // 24..32
+    pub leaves_qty: u64,            // 32..40
+    pub reserved_exposure_qty: u64, // 40..48
+    pub account_slot: u16,          // 48..50
+    pub symbol_slot: u16,           // 50..52
+    pub is_buy: bool,               // 52
+    pub state: OrderState,          // 53
+    pub has_pending: bool,          // 54
+    pub _pad: [u8; 9],              // 55..64
+}
+
+const _: () = assert!(std::mem::size_of::<OrderRecordSlot>() == 64);
+
+/// Cold `35=G` replace extension stored in a parallel slab (never loaded into L1 on normal fills/cancels!).
+#[derive(Debug, Clone, Copy, Default)]
+struct OrderPendingExt {
+    pending_cl_ord_id_hash: u64,
+    pending_qty: u64,
+    pending_price: i64,
 }
 
 impl Default for OrderRecordSlot {
     fn default() -> Self {
         Self {
             active_cl_ord_id_hash: 0,
-            pending_cl_ord_id_hash: 0,
             working_qty: 0,
             working_price: 0,
-            pending_qty: 0,
-            pending_price: 0,
             cum_qty: 0,
             leaves_qty: 0,
             reserved_exposure_qty: 0,
@@ -87,6 +94,8 @@ impl Default for OrderRecordSlot {
             symbol_slot: 0,
             is_buy: true,
             state: OrderState::Empty,
+            has_pending: false,
+            _pad: [0u8; 9],
         }
     }
 }
@@ -101,11 +110,13 @@ struct IdIndexEntry {
 const DEFAULT_SLAB_CAP: usize = 8192;
 const DEFAULT_INDEX_CAP: usize = 32768; // power-of-2, >= 4x slab cap for fast probing
 
-/// Zero-allocation in-flight OMS state machine.
+/// Zero-allocation in-flight OMS state machine (64B single-cache-line hot slab + 1-cycle Fibonacci hashing).
 pub struct OrderLifecycleFsm {
     slots: Vec<OrderRecordSlot>,
+    pending_ext: Vec<OrderPendingExt>,
     index: Vec<IdIndexEntry>,
     index_mask: usize,
+    index_shift: u32,
     next_alloc_cursor: usize,
     active_count: usize,
     total_reserved_exposure_qty: u64,
@@ -118,12 +129,16 @@ impl Default for OrderLifecycleFsm {
 }
 
 impl OrderLifecycleFsm {
-    /// Pre-allocates all slab & open-addressed lookup tables upfront (cold path only).
+    /// Pre-allocates all hot/cold slabs & open-addressed Fibonacci-hashed lookup tables upfront (cold path only).
     pub fn with_capacity(max_orders: usize) -> Self {
         let slab_cap = max_orders.max(64);
-        let index_cap = (slab_cap * 4).next_power_of_two().max(DEFAULT_INDEX_CAP.min(slab_cap * 4).next_power_of_two());
+        let index_cap = (slab_cap * 4)
+            .next_power_of_two()
+            .max(DEFAULT_INDEX_CAP.min(slab_cap * 4).next_power_of_two());
+        let index_shift = 64 - index_cap.trailing_zeros();
         Self {
             slots: vec![OrderRecordSlot::default(); slab_cap],
+            pending_ext: vec![OrderPendingExt::default(); slab_cap],
             index: vec![
                 IdIndexEntry {
                     key_hash: 0,
@@ -133,6 +148,7 @@ impl OrderLifecycleFsm {
                 index_cap
             ],
             index_mask: index_cap - 1,
+            index_shift,
             next_alloc_cursor: 0,
             active_count: 0,
             total_reserved_exposure_qty: 0,
@@ -144,12 +160,18 @@ impl OrderLifecycleFsm {
         if k == 0 { 1 } else { k }
     }
 
+    /// 1-cycle Fibonacci hash mixer: eliminates sequential integer ClOrdID clustering (`1, 2, 3...`).
+    #[inline(always)]
+    fn index_home(&self, key: u64) -> usize {
+        ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.index_shift) as usize) & self.index_mask
+    }
+
     #[inline(always)]
     fn index_lookup(&self, raw_key: u64) -> Option<usize> {
         let key = Self::sanitize_key(raw_key);
-        let mut idx = (key as usize) & self.index_mask;
+        let mut idx = self.index_home(key);
         for _ in 0..64 {
-            let entry = &self.index[idx];
+            let entry = unsafe { *self.index.get_unchecked(idx) };
             if !entry.occupied {
                 return None;
             }
@@ -164,9 +186,9 @@ impl OrderLifecycleFsm {
     #[inline(always)]
     fn index_insert(&mut self, raw_key: u64, slot_idx: u32) -> bool {
         let key = Self::sanitize_key(raw_key);
-        let mut idx = (key as usize) & self.index_mask;
+        let mut idx = self.index_home(key);
         for _ in 0..64 {
-            let entry = &mut self.index[idx];
+            let entry = unsafe { self.index.get_unchecked_mut(idx) };
             if !entry.occupied || entry.key_hash == key {
                 entry.key_hash = key;
                 entry.slot_idx = slot_idx;
@@ -178,12 +200,12 @@ impl OrderLifecycleFsm {
         false
     }
 
-    /// Knuth Algorithm R backward-shift deletion for open-addressed linear probing:
+    /// Knuth Algorithm R backward-shift deletion for Fibonacci-hashed open-addressed linear probing:
     /// removes `raw_key` in O(1) with ZERO tombstones and ZERO probe-chain degradation over infinite uptime!
     #[inline]
     fn index_remove(&mut self, raw_key: u64) {
         let key = Self::sanitize_key(raw_key);
-        let mut idx = (key as usize) & self.index_mask;
+        let mut idx = self.index_home(key);
         let mut found = None;
         for _ in 0..64 {
             if !self.index[idx].occupied {
@@ -201,7 +223,7 @@ impl OrderLifecycleFsm {
         self.index[hole].occupied = false;
         let mut cur = (hole + 1) & self.index_mask;
         while self.index[cur].occupied {
-            let home = (self.index[cur].key_hash as usize) & self.index_mask;
+            let home = self.index_home(self.index[cur].key_hash);
             // Shift `cur` back into `hole` if `hole` lies cyclically in `[home, cur)`
             let dist_cur = cur.wrapping_sub(home) & self.index_mask;
             let dist_hole = hole.wrapping_sub(home) & self.index_mask;
@@ -226,12 +248,16 @@ impl OrderLifecycleFsm {
             return false;
         }
         let active_key = self.slots[slot_idx].active_cl_ord_id_hash;
-        let pending_key = self.slots[slot_idx].pending_cl_ord_id_hash;
+        let had_pending = self.slots[slot_idx].has_pending;
         if active_key != 0 {
             self.index_remove(active_key);
         }
-        if pending_key != 0 {
-            self.index_remove(pending_key);
+        if had_pending {
+            let pending_key = self.pending_ext[slot_idx].pending_cl_ord_id_hash;
+            if pending_key != 0 {
+                self.index_remove(pending_key);
+            }
+            self.pending_ext[slot_idx] = OrderPendingExt::default();
         }
         self.slots[slot_idx] = OrderRecordSlot::default();
         self.next_alloc_cursor = slot_idx;
@@ -284,11 +310,8 @@ impl OrderLifecycleFsm {
 
         let slot = &mut self.slots[slot_idx];
         slot.active_cl_ord_id_hash = Self::sanitize_key(cl_ord_id_hash);
-        slot.pending_cl_ord_id_hash = 0;
         slot.working_qty = qty;
         slot.working_price = price;
-        slot.pending_qty = 0;
-        slot.pending_price = 0;
         slot.cum_qty = 0;
         slot.leaves_qty = qty;
         slot.reserved_exposure_qty = qty;
@@ -296,6 +319,7 @@ impl OrderLifecycleFsm {
         slot.symbol_slot = symbol_slot;
         slot.is_buy = is_buy;
         slot.state = OrderState::New;
+        slot.has_pending = false;
 
         self.active_count += 1;
         let exposure_delta = self.apply_reserved_delta(0, qty);
@@ -345,14 +369,16 @@ impl OrderLifecycleFsm {
         }
 
         let slot = &mut self.slots[slot_idx];
+        let ext = &mut self.pending_ext[slot_idx];
         let old_reserved = slot.reserved_exposure_qty;
         let current_leaves = slot.working_qty.saturating_sub(slot.cum_qty);
         let pending_leaves = new_qty.saturating_sub(slot.cum_qty);
         let new_reserved = current_leaves.max(pending_leaves);
 
-        slot.pending_cl_ord_id_hash = Self::sanitize_key(new_cl_ord_id_hash);
-        slot.pending_qty = new_qty;
-        slot.pending_price = new_price;
+        ext.pending_cl_ord_id_hash = Self::sanitize_key(new_cl_ord_id_hash);
+        ext.pending_qty = new_qty;
+        ext.pending_price = new_price;
+        slot.has_pending = true;
         slot.leaves_qty = current_leaves;
         slot.reserved_exposure_qty = new_reserved;
         slot.state = OrderState::PendingReplace;
@@ -393,8 +419,13 @@ impl OrderLifecycleFsm {
         }
 
         let old_reserved = slot.reserved_exposure_qty;
+        let pending_qty_val = if slot.state == OrderState::PendingReplace {
+            self.pending_ext[slot_idx].pending_qty
+        } else {
+            0
+        };
         let max_possible_qty = if slot.state == OrderState::PendingReplace {
-            slot.working_qty.max(slot.pending_qty)
+            slot.working_qty.max(pending_qty_val)
         } else {
             slot.working_qty
         };
@@ -406,15 +437,15 @@ impl OrderLifecycleFsm {
 
         let (new_reserved, new_state) = if slot.state == OrderState::PendingReplace {
             let rem_old = slot.working_qty.saturating_sub(new_cum);
-            let rem_pending = slot.pending_qty.saturating_sub(new_cum);
+            let rem_pending = pending_qty_val.saturating_sub(new_cum);
             let worst_rem = rem_old.max(rem_pending);
             slot.leaves_qty = rem_old;
             if worst_rem == 0 {
                 // Race condition: both old & pending quantities completely filled before Replace Ack!
                 slot.working_qty = max_possible_qty;
                 slot.leaves_qty = 0;
-                slot.pending_qty = 0;
-                slot.pending_cl_ord_id_hash = 0;
+                slot.has_pending = false;
+                self.pending_ext[slot_idx] = OrderPendingExt::default();
                 (0, OrderState::Filled)
             } else {
                 (worst_rem, OrderState::PendingReplace)
@@ -474,12 +505,12 @@ impl OrderLifecycleFsm {
         }
 
         let old_reserved = slot.reserved_exposure_qty;
-        slot.active_cl_ord_id_hash = slot.pending_cl_ord_id_hash;
-        slot.working_qty = slot.pending_qty;
-        slot.working_price = slot.pending_price;
-        slot.pending_cl_ord_id_hash = 0;
-        slot.pending_qty = 0;
-        slot.pending_price = 0;
+        let ext = &mut self.pending_ext[slot_idx];
+        slot.active_cl_ord_id_hash = ext.pending_cl_ord_id_hash;
+        slot.working_qty = ext.pending_qty;
+        slot.working_price = ext.pending_price;
+        slot.has_pending = false;
+        *ext = OrderPendingExt::default();
 
         let new_leaves = slot.working_qty.saturating_sub(slot.cum_qty);
         slot.leaves_qty = new_leaves;
@@ -536,9 +567,8 @@ impl OrderLifecycleFsm {
         }
 
         let old_reserved = slot.reserved_exposure_qty;
-        slot.pending_cl_ord_id_hash = 0;
-        slot.pending_qty = 0;
-        slot.pending_price = 0;
+        slot.has_pending = false;
+        self.pending_ext[slot_idx] = OrderPendingExt::default();
 
         let new_leaves = slot.working_qty.saturating_sub(slot.cum_qty);
         slot.leaves_qty = new_leaves;
@@ -607,8 +637,8 @@ impl OrderLifecycleFsm {
         }
 
         let old_reserved = slot.reserved_exposure_qty;
-        slot.pending_cl_ord_id_hash = 0;
-        slot.pending_qty = 0;
+        slot.has_pending = false;
+        self.pending_ext[slot_idx] = OrderPendingExt::default();
         slot.leaves_qty = 0;
         slot.reserved_exposure_qty = 0;
         slot.state = OrderState::Canceled;
@@ -648,7 +678,7 @@ impl OrderLifecycleFsm {
     /// Formally verify **Invariant `I9`** across every single slot in the slab.
     pub fn verify_invariants(&self) -> Result<(), &'static str> {
         let mut sum_reserved = 0u64;
-        for slot in &self.slots {
+        for (i, slot) in self.slots.iter().enumerate() {
             match slot.state {
                 OrderState::Empty => {}
                 OrderState::New | OrderState::PartiallyFilled | OrderState::PendingCancel => {
@@ -661,7 +691,7 @@ impl OrderLifecycleFsm {
                 }
                 OrderState::PendingReplace => {
                     let rem_old = slot.working_qty.saturating_sub(slot.cum_qty);
-                    let rem_pending = slot.pending_qty.saturating_sub(slot.cum_qty);
+                    let rem_pending = self.pending_ext[i].pending_qty.saturating_sub(slot.cum_qty);
                     let expected = rem_old.max(rem_pending);
                     if slot.reserved_exposure_qty != expected {
                         return Err("I9 violation: PendingReplace reserved != max(rem_old, rem_pending)");

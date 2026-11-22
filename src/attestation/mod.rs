@@ -225,6 +225,186 @@ impl Sha256Hasher {
 
     #[inline(always)]
     fn compress(h: &mut [u32; 8], chunk: &[u8]) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("sha2") {
+                unsafe {
+                    Self::compress_aarch64_sha2(h, chunk);
+                }
+                return;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("sha")
+                && std::arch::is_x86_feature_detected!("ssse3")
+                && std::arch::is_x86_feature_detected!("sse4.1")
+            {
+                unsafe {
+                    Self::compress_x86_shani(h, chunk);
+                }
+                return;
+            }
+        }
+        Self::compress_scalar(h, chunk);
+    }
+
+    /// Hardware silicon ARMv8-A `FEAT_SHA256` 64-round block compression (`0` heap allocs).
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "sha2")]
+    unsafe fn compress_aarch64_sha2(h: &mut [u32; 8], chunk: &[u8]) {
+        use core::arch::aarch64::*;
+
+        let k_ptr = Self::K.as_ptr();
+        let c_ptr = chunk.as_ptr();
+
+        let mut abcd = vld1q_u32(h.as_ptr());
+        let mut efgh = vld1q_u32(h.as_ptr().add(4));
+        let abcd_save = abcd;
+        let efgh_save = efgh;
+
+        let mut m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(c_ptr)));
+        let mut m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(c_ptr.add(16))));
+        let mut m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(c_ptr.add(32))));
+        let mut m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(c_ptr.add(48))));
+
+        macro_rules! sha256_4rounds {
+            ($m:expr, $k_off:expr) => {{
+                let wk = vaddq_u32($m, vld1q_u32(k_ptr.add($k_off)));
+                let prev = abcd;
+                abcd = vsha256hq_u32(abcd, efgh, wk);
+                efgh = vsha256h2q_u32(efgh, prev, wk);
+            }};
+        }
+
+        // Rounds 0..15 + schedule 16..31
+        sha256_4rounds!(m0, 0);
+        m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        sha256_4rounds!(m1, 4);
+        m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+        sha256_4rounds!(m2, 8);
+        m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+        sha256_4rounds!(m3, 12);
+        m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+
+        // Rounds 16..31 + schedule 32..47
+        sha256_4rounds!(m0, 16);
+        m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        sha256_4rounds!(m1, 20);
+        m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+        sha256_4rounds!(m2, 24);
+        m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+        sha256_4rounds!(m3, 28);
+        m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+
+        // Rounds 32..47 + schedule 48..63
+        sha256_4rounds!(m0, 32);
+        m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        sha256_4rounds!(m1, 36);
+        m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+        sha256_4rounds!(m2, 40);
+        m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+        sha256_4rounds!(m3, 44);
+        m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+
+        // Rounds 48..63
+        sha256_4rounds!(m0, 48);
+        sha256_4rounds!(m1, 52);
+        sha256_4rounds!(m2, 56);
+        sha256_4rounds!(m3, 60);
+
+        abcd = vaddq_u32(abcd, abcd_save);
+        efgh = vaddq_u32(efgh, efgh_save);
+        vst1q_u32(h.as_mut_ptr(), abcd);
+        vst1q_u32(h.as_mut_ptr().add(4), efgh);
+    }
+
+    /// Hardware silicon Intel/AMD `SHA-NI` 64-round block compression (`0` heap allocs).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sha,ssse3,sse4.1")]
+    unsafe fn compress_x86_shani(h: &mut [u32; 8], chunk: &[u8]) {
+        use core::arch::x86_64::*;
+
+        let k_ptr = Self::K.as_ptr() as *const __m128i;
+        let c_ptr = chunk.as_ptr() as *const __m128i;
+        let shuf_mask = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b_u64 as i64, 0x0405_0607_0001_0203_u64 as i64);
+
+        let mut tmp = _mm_loadu_si128(h.as_ptr() as *const __m128i);
+        let mut state1 = _mm_loadu_si128(h.as_ptr().add(4) as *const __m128i);
+        tmp = _mm_shuffle_epi32(tmp, 0xB1);
+        state1 = _mm_shuffle_epi32(state1, 0x1B);
+        let mut state0 = _mm_alignr_epi8(tmp, state1, 8);
+        state1 = _mm_blend_epi16(state1, tmp, 0xF0);
+        let abef_save = state0;
+        let cdgh_save = state1;
+
+        let mut m0 = _mm_shuffle_epi8(_mm_loadu_si128(c_ptr), shuf_mask);
+        let mut m1 = _mm_shuffle_epi8(_mm_loadu_si128(c_ptr.add(1)), shuf_mask);
+        let mut m2 = _mm_shuffle_epi8(_mm_loadu_si128(c_ptr.add(2)), shuf_mask);
+        let mut m3 = _mm_shuffle_epi8(_mm_loadu_si128(c_ptr.add(3)), shuf_mask);
+
+        macro_rules! shani_4rounds {
+            ($m:expr, $k_idx:expr) => {{
+                let mut msg = _mm_add_epi32($m, _mm_loadu_si128(k_ptr.add($k_idx)));
+                state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+                msg = _mm_shuffle_epi32(msg, 0x0E);
+                state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            }};
+        }
+
+        macro_rules! shani_sched {
+            ($a:expr, $b:expr, $c:expr, $d:expr) => {{
+                let t = _mm_sha256msg1_epu32($a, $b);
+                let u = _mm_alignr_epi8($d, $c, 4);
+                let v = _mm_add_epi32(t, u);
+                $a = _mm_sha256msg2_epu32(v, $d);
+            }};
+        }
+
+        shani_4rounds!(m0, 0);
+        shani_sched!(m0, m1, m2, m3);
+        shani_4rounds!(m1, 1);
+        shani_sched!(m1, m2, m3, m0);
+        shani_4rounds!(m2, 2);
+        shani_sched!(m2, m3, m0, m1);
+        shani_4rounds!(m3, 3);
+        shani_sched!(m3, m0, m1, m2);
+
+        shani_4rounds!(m0, 4);
+        shani_sched!(m0, m1, m2, m3);
+        shani_4rounds!(m1, 5);
+        shani_sched!(m1, m2, m3, m0);
+        shani_4rounds!(m2, 6);
+        shani_sched!(m2, m3, m0, m1);
+        shani_4rounds!(m3, 7);
+        shani_sched!(m3, m0, m1, m2);
+
+        shani_4rounds!(m0, 8);
+        shani_sched!(m0, m1, m2, m3);
+        shani_4rounds!(m1, 9);
+        shani_sched!(m1, m2, m3, m0);
+        shani_4rounds!(m2, 10);
+        shani_sched!(m2, m3, m0, m1);
+        shani_4rounds!(m3, 11);
+        shani_sched!(m3, m0, m1, m2);
+
+        shani_4rounds!(m0, 12);
+        shani_4rounds!(m1, 13);
+        shani_4rounds!(m2, 14);
+        shani_4rounds!(m3, 15);
+
+        state0 = _mm_add_epi32(state0, abef_save);
+        state1 = _mm_add_epi32(state1, cdgh_save);
+        let t0 = _mm_shuffle_epi32(state0, 0x1B);
+        let t1 = _mm_shuffle_epi32(state1, 0xB1);
+        let out0 = _mm_blend_epi16(t0, t1, 0xF0);
+        let out1 = _mm_alignr_epi8(t1, t0, 8);
+        _mm_storeu_si128(h.as_mut_ptr() as *mut __m128i, out0);
+        _mm_storeu_si128(h.as_mut_ptr().add(4) as *mut __m128i, out1);
+    }
+
+    #[inline(always)]
+    fn compress_scalar(h: &mut [u32; 8], chunk: &[u8]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -324,14 +504,31 @@ impl Default for Sha256Hasher {
     }
 }
 
-/// Pure-Rust zero-allocation RFC-6234 SHA-256 (verified against NIST test vectors, 0 heap allocs).
+/// Returns `true` if native hardware silicon SHA-256 (`ARMv8 FEAT_SHA256` or `x86_64 SHA-NI`) is active.
+#[inline]
+pub fn sha256_hw_accelerated() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        return std::arch::is_aarch64_feature_detected!("sha2");
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        return std::arch::is_x86_feature_detected!("sha")
+            && std::arch::is_x86_feature_detected!("ssse3")
+            && std::arch::is_x86_feature_detected!("sse4.1");
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// Pure-Rust zero-allocation RFC-6234 SHA-256 (verified against NIST test vectors, hardware-accelerated, 0 heap allocs).
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256Hasher::new();
     h.update(data);
     h.finalize()
 }
 
-/// Pure-Rust zero-allocation RFC-2104 HMAC-SHA256 (streaming, 0 heap allocs for any message size).
+/// Pure-Rust zero-allocation RFC-2104 HMAC-SHA256 (streaming, hardware-accelerated, 0 heap allocs for any message size).
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut key_block = [0u8; 64];
     if key.len() > 64 {
@@ -369,5 +566,18 @@ mod tests {
             hex_encode(&digest),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        // NIST 2-block vector
+        let two_blk = sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+        assert_eq!(
+            hex_encode(&two_blk),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Hardware vs scalar bit-exact compression equivalence
+        let block = [0x5Au8; 64];
+        let mut h_hw = Sha256Hasher::new().h;
+        let mut h_sc = Sha256Hasher::new().h;
+        Sha256Hasher::compress(&mut h_hw, &block);
+        Sha256Hasher::compress_scalar(&mut h_sc, &block);
+        assert_eq!(h_hw, h_sc);
     }
 }

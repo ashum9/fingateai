@@ -510,3 +510,335 @@ impl Drop for MappedShmChannel {
         }
     }
 }
+
+// =============================================================================
+// Track I6: 128-Byte Cache-Line Isolated Single-MESI Sequence-Stamped SHM Ring
+// (`FGSHM002` — Eliminates Apple Silicon 128B & Xeon Adjacent-Line False Sharing!)
+// =============================================================================
+
+pub const SHM_STAMPED_MAGIC: [u8; 8] = *b"FGSHM002";
+
+/// Single 128-byte physical cache-line request slot: atomic `seq_stamp` + 64B `NormalizedOrderEvent`
+/// share the EXACT same 128B cache line so consumer polls readiness & reads payload in **ONE MESI transfer**!
+#[repr(C, align(128))]
+pub struct StampedReqSlot {
+    pub seq_stamp: AtomicU64,
+    pub _pad: [u8; 56],
+    pub payload: NormalizedOrderEvent,
+}
+
+const _: () = assert!(std::mem::size_of::<StampedReqSlot>() == 128);
+
+/// Single 128-byte physical cache-line verdict slot: atomic `seq_stamp` + 64B `ShmOrderVerdict`.
+#[repr(C, align(128))]
+pub struct StampedRespSlot {
+    pub seq_stamp: AtomicU64,
+    pub _pad: [u8; 56],
+    pub payload: ShmOrderVerdict,
+}
+
+const _: () = assert!(std::mem::size_of::<StampedRespSlot>() == 128);
+
+/// Complete 128-byte cache-line isolated sequence-stamped POSIX `MAP_SHARED` channel (`FGSHM002`).
+///
+/// Zero-Dependency Single-MESI Design:
+/// - Each 128B slot co-locates `seq_stamp` + 64B payload on ONE physical Apple Silicon / Xeon cache line.
+/// - Consumer NEVER dirties `slot.seq_stamp` — it polls ONE cache line (`seq_stamp == seq + 1`) and
+///   immediately gets BOTH readiness & payload in 1 single MESI transfer, updating 128B-isolated
+///   `req_head` / `resp_head` credit watermarks lazily (cutting cross-core cache misses from 2 -> 1!).
+#[repr(C, align(128))]
+pub struct ShmStampedLayout {
+    // Cache line 0 (0..128): Metadata & liveness
+    pub magic: [u8; 8],               // 0..8
+    pub version: u32,                 // 8..12
+    pub ring_capacity: u32,           // 12..16
+    pub pod_slot: u16,                // 16..18
+    pub _pad0: u16,                   // 18..20
+    pub pod_pid: AtomicU32,           // 20..24
+    pub gateway_pid: AtomicU32,       // 24..28
+    pub gateway_kill_flag: AtomicU32, // 28..32
+    pub pod_heartbeat_tsc: AtomicU64, // 32..40
+    pub _pad_hdr: [u8; 88],           // 40..128
+
+    // Cache line 1 (128..256): Consumer-updated request credit watermark (128B isolated!)
+    pub req_head: AtomicU64,
+    pub _pad_req_head: [u8; 120],
+
+    // Cache line 2 (256..384): Consumer-updated response credit watermark (128B isolated!)
+    pub resp_head: AtomicU64,
+    pub _pad_resp_head: [u8; 120],
+
+    // Slots (384..): 256 x 128B requests + 256 x 128B verdicts
+    pub req_slots: [StampedReqSlot; SHM_RING_CAP],
+    pub resp_slots: [StampedRespSlot; SHM_RING_CAP],
+}
+
+const _: () = assert!(std::mem::offset_of!(ShmStampedLayout, req_head) == 128);
+const _: () = assert!(std::mem::offset_of!(ShmStampedLayout, resp_head) == 256);
+const _: () = assert!(std::mem::offset_of!(ShmStampedLayout, req_slots) == 384);
+
+/// Track I6: Wait-free 128B sequence-stamped POSIX SHM channel (1 MESI line transfer per message).
+pub struct FastStampedShmChannel {
+    ptr: NonNull<ShmStampedLayout>,
+    byte_len: usize,
+    _file: File,
+}
+
+unsafe impl Send for FastStampedShmChannel {}
+unsafe impl Sync for FastStampedShmChannel {}
+
+impl FastStampedShmChannel {
+    pub fn create<P: AsRef<Path>>(path: P, pod_slot: u16) -> std::io::Result<Self> {
+        let byte_len = std::mem::size_of::<ShmStampedLayout>();
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        file.set_len(byte_len as u64)?;
+        let mut mapped = Self::mmap_file(file, byte_len)?;
+        unsafe {
+            let layout = mapped.ptr.as_mut();
+            std::ptr::write_bytes(layout as *mut ShmStampedLayout, 0, 1);
+            layout.magic = SHM_STAMPED_MAGIC;
+            layout.version = 2;
+            layout.ring_capacity = SHM_RING_CAP as u32;
+            layout.pod_slot = pod_slot;
+            layout.gateway_pid.store(std::process::id(), Ordering::Release);
+            layout.req_head.store(0, Ordering::Relaxed);
+            layout.resp_head.store(0, Ordering::Relaxed);
+            for i in 0..SHM_RING_CAP {
+                layout.req_slots[i].seq_stamp.store(0, Ordering::Relaxed);
+                layout.resp_slots[i].seq_stamp.store(0, Ordering::Relaxed);
+            }
+            std::sync::atomic::fence(Ordering::Release);
+        }
+        Ok(mapped)
+    }
+
+    pub fn open<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
+        let byte_len = std::mem::size_of::<ShmStampedLayout>();
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let mapped = Self::mmap_file(file, byte_len)?;
+        if mapped.layout().magic != SHM_STAMPED_MAGIC {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid FGSHM002 stamped SHM magic",
+            ));
+        }
+        Ok(mapped)
+    }
+
+    fn mmap_file(file: File, byte_len: usize) -> std::io::Result<Self> {
+        const PROT_READ: i32 = 0x1;
+        const PROT_WRITE: i32 = 0x2;
+        const MAP_SHARED: i32 = 0x1;
+        extern "C" {
+            fn mmap(
+                addr: *mut std::ffi::c_void,
+                length: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut std::ffi::c_void;
+        }
+        let raw = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                byte_len,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if raw == (!0usize as *mut std::ffi::c_void) || raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            ptr: NonNull::new(raw as *mut ShmStampedLayout).unwrap(),
+            byte_len,
+            _file: file,
+        })
+    }
+
+    #[inline(always)]
+    pub fn layout(&self) -> &ShmStampedLayout {
+        unsafe { self.ptr.as_ref() }
+    }
+
+    #[inline]
+    pub fn pod_endpoint(&self) -> StampedPodEndpoint<'_> {
+        StampedPodEndpoint {
+            chan: self,
+            req_seq: 0,
+            cached_req_head: 0,
+            resp_seq: 0,
+        }
+    }
+
+    #[inline]
+    pub fn gateway_endpoint(&self) -> StampedGatewayEndpoint<'_> {
+        StampedGatewayEndpoint {
+            chan: self,
+            req_seq: 0,
+            resp_seq: 0,
+            cached_resp_head: 0,
+        }
+    }
+}
+
+impl Drop for FastStampedShmChannel {
+    fn drop(&mut self) {
+        extern "C" {
+            fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+        }
+        unsafe {
+            munmap(self.ptr.as_ptr() as *mut std::ffi::c_void, self.byte_len);
+        }
+    }
+}
+
+/// Strategy-pod endpoint for 128B single-MESI sequence-stamped SHM (`0` false sharing, `0` allocs).
+pub struct StampedPodEndpoint<'a> {
+    chan: &'a FastStampedShmChannel,
+    req_seq: u64,
+    cached_req_head: u64,
+    resp_seq: u64,
+}
+
+impl<'a> StampedPodEndpoint<'a> {
+    /// Zero-acquire fast publish: writes 64B payload + `seq_stamp` in ONE 128B cache line!
+    #[inline(always)]
+    pub fn try_publish_order_in_place<F: FnOnce(&mut NormalizedOrderEvent)>(&mut self, writer: F) -> bool {
+        let seq = self.req_seq;
+        if seq.wrapping_sub(self.cached_req_head) >= (SHM_RING_CAP as u64) - 1 {
+            self.cached_req_head = self.chan.layout().req_head.load(Ordering::Acquire);
+            if seq.wrapping_sub(self.cached_req_head) >= (SHM_RING_CAP as u64) - 1 {
+                return false;
+            }
+        }
+        let next = seq.wrapping_add(1);
+        unsafe {
+            let slot = &mut *(*self.chan.ptr.as_ptr())
+                .req_slots
+                .as_mut_ptr()
+                .add((seq as usize) & SHM_RING_MASK);
+            writer(&mut slot.payload);
+            slot.seq_stamp.store(next, Ordering::Release);
+        }
+        self.req_seq = next;
+        true
+    }
+
+    /// Wait for the next verdict in ONE single 128B MESI transfer (zero write-back to `slot.seq_stamp`!).
+    #[inline(always)]
+    pub fn wait_verdict_in_place<R, F: FnOnce(&ShmOrderVerdict) -> R>(&mut self, reader: F) -> R {
+        let seq = self.resp_seq;
+        let expected = seq.wrapping_add(1);
+        unsafe {
+            let base = self.chan.ptr.as_ptr();
+            let slot = &*(*base)
+                .resp_slots
+                .as_ptr()
+                .add((seq as usize) & SHM_RING_MASK);
+            let mut spins = 0u32;
+            while slot.seq_stamp.load(Ordering::Acquire) != expected {
+                spins = spins.wrapping_add(1);
+                if spins > 8192 {
+                    std::hint::spin_loop();
+                }
+            }
+            let res = reader(&slot.payload);
+            self.resp_seq = expected;
+            // Lazy credit release every 32 slots (avoids remote cache-line invalidation on every message!)
+            if (expected & 31) == 0 {
+                (*base).resp_head.store(expected, Ordering::Release);
+            }
+            res
+        }
+    }
+
+    #[inline(always)]
+    pub fn try_poll_verdict_in_place<R, F: FnOnce(&ShmOrderVerdict) -> R>(&mut self, reader: F) -> Option<R> {
+        let seq = self.resp_seq;
+        let expected = seq.wrapping_add(1);
+        unsafe {
+            let base = self.chan.ptr.as_ptr();
+            let slot = &*(*base)
+                .resp_slots
+                .as_ptr()
+                .add((seq as usize) & SHM_RING_MASK);
+            if slot.seq_stamp.load(Ordering::Acquire) != expected {
+                return None;
+            }
+            let res = reader(&slot.payload);
+            self.resp_seq = expected;
+            if (expected & 31) == 0 {
+                (*base).resp_head.store(expected, Ordering::Release);
+            }
+            Some(res)
+        }
+    }
+}
+
+/// Gateway core endpoint for 128B single-MESI sequence-stamped SHM (`0` false sharing, `0` allocs).
+pub struct StampedGatewayEndpoint<'a> {
+    chan: &'a FastStampedShmChannel,
+    req_seq: u64,
+    resp_seq: u64,
+    cached_resp_head: u64,
+}
+
+impl<'a> StampedGatewayEndpoint<'a> {
+    #[inline(always)]
+    pub fn try_poll_order_in_place<R, F: FnOnce(&NormalizedOrderEvent) -> R>(&mut self, reader: F) -> Option<R> {
+        let seq = self.req_seq;
+        let expected = seq.wrapping_add(1);
+        unsafe {
+            let base = self.chan.ptr.as_ptr();
+            let slot = &*(*base)
+                .req_slots
+                .as_ptr()
+                .add((seq as usize) & SHM_RING_MASK);
+            if slot.seq_stamp.load(Ordering::Acquire) != expected {
+                return None;
+            }
+            let res = reader(&slot.payload);
+            self.req_seq = expected;
+            if (expected & 31) == 0 {
+                (*base).req_head.store(expected, Ordering::Release);
+            }
+            Some(res)
+        }
+    }
+
+    #[inline(always)]
+    pub fn try_publish_verdict_in_place<F: FnOnce(&mut ShmOrderVerdict)>(&mut self, writer: F) -> bool {
+        let seq = self.resp_seq;
+        if seq.wrapping_sub(self.cached_resp_head) >= (SHM_RING_CAP as u64) - 1 {
+            self.cached_resp_head = self.chan.layout().resp_head.load(Ordering::Acquire);
+            if seq.wrapping_sub(self.cached_resp_head) >= (SHM_RING_CAP as u64) - 1 {
+                return false;
+            }
+        }
+        let next = seq.wrapping_add(1);
+        unsafe {
+            let slot = &mut *(*self.chan.ptr.as_ptr())
+                .resp_slots
+                .as_mut_ptr()
+                .add((seq as usize) & SHM_RING_MASK);
+            writer(&mut slot.payload);
+            slot.seq_stamp.store(next, Ordering::Release);
+        }
+        self.resp_seq = next;
+        true
+    }
+}

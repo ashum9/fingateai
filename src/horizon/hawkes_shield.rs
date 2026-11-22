@@ -118,8 +118,11 @@ impl HawkesToxicFlowShield {
     }
 
     /// Observe one market trade/order event inline (`< 10 ns`, `0` floats, `0 B` alloc).
+    /// Track I7 Hardening: monotonic timestamp watermark (immune to NTP/clock regression) +
+    /// bounded saturation cap (immune to `dt == 0` microsecond burst arithmetic overflow!).
     #[inline(always)]
     pub fn observe_flow(&mut self, now_ns: u64, is_buy: bool, volume: u64) -> ToxicityRegime {
+        const MAX_INTENSITY_E4: u64 = 100_000_000_000;
         // 1. Recursive Hawkes exponential decay via O(1) LUT lookup
         let dt = now_ns.saturating_sub(self.last_event_ns);
         let decay_e4: u64 = if self.last_event_ns == 0 {
@@ -130,8 +133,12 @@ impl HawkesToxicFlowShield {
         };
         let excess = self.current_intensity_e4.saturating_sub(self.mu_e4);
         let decayed_excess = (excess.saturating_mul(decay_e4)) / 10_000;
-        self.current_intensity_e4 = self.mu_e4 + decayed_excess + self.alpha_e4;
-        self.last_event_ns = now_ns;
+        self.current_intensity_e4 = self
+            .mu_e4
+            .saturating_add(decayed_excess)
+            .saturating_add(self.alpha_e4)
+            .min(MAX_INTENSITY_E4);
+        self.last_event_ns = self.last_event_ns.max(now_ns);
 
         // 2. O(1) Volume-Synchronized VPIN update
         if is_buy {
@@ -184,6 +191,15 @@ impl HawkesToxicFlowShield {
             }
         } else {
             ToxicityRegime::Calm
+        }
+    }
+
+    #[inline(always)]
+    pub fn current_vpin_e4(&self) -> u32 {
+        if self.buckets_filled >= 4 && self.rolling_volume_sum > 0 {
+            ((self.rolling_imbalance_sum.saturating_mul(10_000)) / self.rolling_volume_sum) as u32
+        } else {
+            0
         }
     }
 }

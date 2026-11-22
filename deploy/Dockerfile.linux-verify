@@ -26,6 +26,6 @@ RUN cc -std=c11 -Wall -Wextra -Werror -fsyntax-only include/fingate.h \
  && clang -O2 -g -target bpf -c crates/fingate-xdp-ebpf/c_ref/fingate_xdp_kern.c -o /tmp/fingate_xdp_kern.o \
  && bash hw/fpga_gatekeeper/build_and_sim.sh \
  && cargo test \
- && cargo build --release --bin fingate_moat_gate --bin fingate_gap_closure --bin fingate_ship_gate --bin fingate_track_c
+ && cargo build --release --bin fingate_singularity_gate --bin fingate_horizon_bench --bin fingate_frontier_bench --bin fingate_moat_gate --bin fingate_gap_closure --bin fingate_ship_gate --bin fingate_track_c
 
-CMD ["bash", "-lc", "./target/release/fingate_moat_gate --offline && ./target/release/fingate_gap_closure"]
+CMD ["bash", "-lc", "./target/release/fingate_singularity_gate && ./target/release/fingate_moat_gate --offline && ./target/release/fingate_gap_closure"]

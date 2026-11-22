@@ -300,6 +300,24 @@ impl SpeculativeOrderVault {
             .map_err(|_| SpeculativeTriggerError::TransportBusy)
     }
 
+    /// Track I7: Re-sync TCP sequence number in-place with O(1) RFC 1624 checksum patch (supports `u32::MAX -> 0` wrap!).
+    #[inline]
+    pub fn rearm_tcp_seq(&mut self, slot_id: usize, new_tcp_seq: u32) -> bool {
+        let Some(tpl) = self.templates.get_mut(slot_id).filter(|t| t.armed) else {
+            return false;
+        };
+        let csum = rfc1624_update_bytes4(
+            tpl.cached_tcp_csum,
+            tpl.tcp_seq.to_be_bytes(),
+            new_tcp_seq.to_be_bytes(),
+        );
+        tpl.frame[TCP_OFF_SEQ..TCP_OFF_SEQ + 4].copy_from_slice(&new_tcp_seq.to_be_bytes());
+        tpl.frame[TCP_OFF_CSUM..TCP_OFF_CSUM + 2].copy_from_slice(&csum.to_be_bytes());
+        tpl.tcp_seq = new_tcp_seq;
+        tpl.cached_tcp_csum = csum;
+        true
+    }
+
     pub fn inspect_frame(&self, slot_id: usize) -> Option<&[u8; SPECULATIVE_FRAME_LEN]> {
         self.templates.get(slot_id).map(|t| &t.frame)
     }

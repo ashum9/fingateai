@@ -93,7 +93,8 @@ impl<'a> SbeWireView<'a> {
 }
 
 /// Zero-heap-allocation parsed view over a validated FIX wire frame (`&'a [u8]`).
-/// Uses uninitialized stack slots (`MaybeUninit<TagSlice>`) and O(1) hot-tag direct indices.
+/// Uses uninitialized stack slots (`MaybeUninit<TagSlice>`) and O(1) hot-tag direct indices
+/// for all 8 order-entry fields (`1, 11, 34, 35, 38, 44, 54, 55`).
 #[derive(Clone)]
 pub struct FixWireView<'a> {
     raw: &'a [u8],
@@ -103,6 +104,26 @@ pub struct FixWireView<'a> {
     idx_msg_type: u8,
     idx_msg_seq: u8,
     idx_cl_ord_id: u8,
+    idx_account: u8,
+    idx_order_qty: u8,
+    idx_price: u8,
+    idx_side: u8,
+    idx_symbol: u8,
+    pub body_length: usize,
+    pub checksum: u8,
+}
+
+/// Track I5: Direct single-pass fused SIMD + SWAR extracted FIX 4.4 order fields (`0` TagSlice writes, `0` allocs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastFixOrderFields<'a> {
+    pub msg_type: &'a [u8],
+    pub msg_seq_num: u64,
+    pub cl_ord_id: &'a [u8],
+    pub symbol: &'a [u8],
+    pub account: &'a [u8],
+    pub side: u8,
+    pub order_qty: u64,
+    pub price_whole: u64,
     pub body_length: usize,
     pub checksum: u8,
 }
@@ -230,6 +251,11 @@ impl<'a> FixWireView<'a> {
         let mut idx_msg_type = u8::MAX;
         let mut idx_msg_seq = u8::MAX;
         let mut idx_cl_ord_id = u8::MAX;
+        let mut idx_account = u8::MAX;
+        let mut idx_order_qty = u8::MAX;
+        let mut idx_price = u8::MAX;
+        let mut idx_side = u8::MAX;
+        let mut idx_symbol = u8::MAX;
 
         let base = raw.as_ptr();
         let body_start = second_delim + 1;
@@ -300,13 +326,17 @@ impl<'a> FixWireView<'a> {
                 let tag_num = unsafe { parse_tag_num_fast(base, cursor, eq_pos - cursor) }
                     .ok_or(WireFramingError::MalformedTagField)?;
 
-                // Cache hot-tag slot indices in O(1)
-                if tag_num == 35 && idx_msg_type == u8::MAX {
-                    idx_msg_type = tag_count as u8;
-                } else if tag_num == 34 && idx_msg_seq == u8::MAX {
-                    idx_msg_seq = tag_count as u8;
-                } else if tag_num == 11 && idx_cl_ord_id == u8::MAX {
-                    idx_cl_ord_id = tag_count as u8;
+                // Cache all 8 hot order-entry tag slot indices in O(1)
+                match tag_num {
+                    35 if idx_msg_type == u8::MAX => idx_msg_type = tag_count as u8,
+                    34 if idx_msg_seq == u8::MAX => idx_msg_seq = tag_count as u8,
+                    11 if idx_cl_ord_id == u8::MAX => idx_cl_ord_id = tag_count as u8,
+                    1 if idx_account == u8::MAX => idx_account = tag_count as u8,
+                    38 if idx_order_qty == u8::MAX => idx_order_qty = tag_count as u8,
+                    44 if idx_price == u8::MAX => idx_price = tag_count as u8,
+                    54 if idx_side == u8::MAX => idx_side = tag_count as u8,
+                    55 if idx_symbol == u8::MAX => idx_symbol = tag_count as u8,
+                    _ => {}
                 }
 
                 let val_start = eq_pos + 1;
@@ -373,12 +403,16 @@ impl<'a> FixWireView<'a> {
                 if end_pos >= trailer_start {
                     return Err(WireFramingError::MalformedTagField);
                 }
-                if tag_num == 35 && idx_msg_type == u8::MAX {
-                    idx_msg_type = tag_count as u8;
-                } else if tag_num == 34 && idx_msg_seq == u8::MAX {
-                    idx_msg_seq = tag_count as u8;
-                } else if tag_num == 11 && idx_cl_ord_id == u8::MAX {
-                    idx_cl_ord_id = tag_count as u8;
+                match tag_num {
+                    35 if idx_msg_type == u8::MAX => idx_msg_type = tag_count as u8,
+                    34 if idx_msg_seq == u8::MAX => idx_msg_seq = tag_count as u8,
+                    11 if idx_cl_ord_id == u8::MAX => idx_cl_ord_id = tag_count as u8,
+                    1 if idx_account == u8::MAX => idx_account = tag_count as u8,
+                    38 if idx_order_qty == u8::MAX => idx_order_qty = tag_count as u8,
+                    44 if idx_price == u8::MAX => idx_price = tag_count as u8,
+                    54 if idx_side == u8::MAX => idx_side = tag_count as u8,
+                    55 if idx_symbol == u8::MAX => idx_symbol = tag_count as u8,
+                    _ => {}
                 }
                 unsafe {
                     tags.get_unchecked_mut(tag_count).write(TagSlice {
@@ -410,6 +444,218 @@ impl<'a> FixWireView<'a> {
             idx_msg_type,
             idx_msg_seq,
             idx_cl_ord_id,
+            idx_account,
+            idx_order_qty,
+            idx_price,
+            idx_side,
+            idx_symbol,
+            body_length: declared_body_len,
+            checksum: declared_cs,
+        })
+    }
+
+    /// Track I5: Ultra-fast fused SIMD + SWAR single-pass FIX 4.4 order extractor.
+    /// Validates `8=`, `9=`, and modulo-256 `10=` CheckSum AND extracts core order fields directly
+    /// without building a 512-byte `TagSlice[64]` array (`0` heap allocs!).
+    #[inline]
+    pub fn parse_order_fused_swar(raw: &'a [u8]) -> Result<FastFixOrderFields<'a>, WireFramingError> {
+        let len = raw.len();
+        if len < 20 || len > 512 {
+            // Fall back cleanly to general `parse_and_validate` for tiny/oversized frames
+            let v = Self::parse_and_validate(raw)?;
+            return Ok(FastFixOrderFields {
+                msg_type: v.get_raw(35).unwrap_or(&[]),
+                msg_seq_num: v.msg_seq_num().unwrap_or(0),
+                cl_ord_id: v.get_raw(11).unwrap_or(&[]),
+                symbol: v.get_raw(55).unwrap_or(&[]),
+                account: v.get_raw(1).unwrap_or(&[]),
+                side: v.get_raw(54).and_then(|s| s.first().copied()).unwrap_or(0),
+                order_qty: v.get_u64(38).unwrap_or(0),
+                price_whole: v.get_u64(44).unwrap_or(0),
+                body_length: v.body_length,
+                checksum: v.checksum,
+            });
+        }
+
+        if raw[0] != b'8' || raw[1] != b'=' {
+            return Err(WireFramingError::MissingBeginString);
+        }
+        let (delim, first_delim) = if unsafe { *raw.get_unchecked(9) } == SOH
+            || unsafe { *raw.get_unchecked(9) } == b'|'
+        {
+            (unsafe { *raw.get_unchecked(9) }, 9usize)
+        } else {
+            let mut found = None;
+            let search_end = len.min(24);
+            let mut idx = 6;
+            while idx < search_end {
+                let b = unsafe { *raw.get_unchecked(idx) };
+                if b == SOH || b == b'|' {
+                    found = Some((b, idx));
+                    break;
+                }
+                idx += 1;
+            }
+            found.ok_or(WireFramingError::MissingBeginString)?
+        };
+
+        let tag9_start = first_delim + 1;
+        if tag9_start + 3 >= len || raw[tag9_start] != b'9' || raw[tag9_start + 1] != b'=' {
+            return Err(WireFramingError::MissingBodyLength);
+        }
+        let mut cursor_9 = tag9_start + 2;
+        let mut declared_body_len: usize = 0;
+        let mut saw_digit_9 = false;
+        while cursor_9 < len {
+            let b = unsafe { *raw.get_unchecked(cursor_9) };
+            if b == delim {
+                break;
+            }
+            let d = b.wrapping_sub(b'0');
+            if d > 9 {
+                return Err(WireFramingError::InvalidBodyLengthValue);
+            }
+            declared_body_len = declared_body_len.wrapping_mul(10).wrapping_add(d as usize);
+            saw_digit_9 = true;
+            cursor_9 += 1;
+        }
+        if cursor_9 >= len {
+            return Err(WireFramingError::MissingBodyLength);
+        }
+        if !saw_digit_9 {
+            return Err(WireFramingError::InvalidBodyLengthValue);
+        }
+        let second_delim = cursor_9;
+
+        let trailer_start = len - 7;
+        if trailer_start <= second_delim
+            || raw[trailer_start] != b'1'
+            || raw[trailer_start + 1] != b'0'
+            || raw[trailer_start + 2] != b'='
+        {
+            return Err(WireFramingError::MissingCheckSum);
+        }
+        let actual_body_len = trailer_start - (second_delim + 1);
+        if declared_body_len != actual_body_len {
+            return Err(WireFramingError::BodyLengthMismatch {
+                declared: declared_body_len,
+                actual: actual_body_len,
+            });
+        }
+
+        let c0 = raw[trailer_start + 3].wrapping_sub(b'0');
+        let c1 = raw[trailer_start + 4].wrapping_sub(b'0');
+        let c2 = raw[trailer_start + 5].wrapping_sub(b'0');
+        if c0 > 9 || c1 > 9 || c2 > 9 {
+            return Err(WireFramingError::InvalidCheckSumFormat);
+        }
+        let declared_cs = c0.wrapping_mul(100).wrapping_add(c1.wrapping_mul(10)).wrapping_add(c2);
+
+        let base = raw.as_ptr();
+        let mut eq_words = [MaybeUninit::<u64>::uninit(); 8];
+        let mut delim_words = [MaybeUninit::<u64>::uninit(); 8];
+        let eq_ptr = eq_words.as_mut_ptr() as *mut u64;
+        let delim_ptr = delim_words.as_mut_ptr() as *mut u64;
+        let computed_cs = unsafe {
+            simd_fused_checksum_and_masks(base, trailer_start, delim, eq_ptr, delim_ptr)
+        };
+        if computed_cs != declared_cs {
+            return Err(WireFramingError::CheckSumMismatch {
+                declared: declared_cs,
+                computed: computed_cs,
+            });
+        }
+
+        let mut msg_type: &'a [u8] = &[];
+        let mut msg_seq_num: u64 = 0;
+        let mut cl_ord_id: &'a [u8] = &[];
+        let mut symbol: &'a [u8] = &[];
+        let mut account: &'a [u8] = &[];
+        let mut side: u8 = 0;
+        let mut order_qty: u64 = 0;
+        let mut price_whole: u64 = 0;
+
+        let num_words = (trailer_start + 63) >> 6;
+        let mut cursor = second_delim + 1;
+        let mut d_w = cursor >> 6;
+        let mut e_w = d_w;
+        let init_shift = cursor & 63;
+        let mut d_mask = if d_w < num_words {
+            unsafe { *delim_ptr.add(d_w) & (!0u64 << init_shift) }
+        } else {
+            0
+        };
+        let mut e_mask = if e_w < num_words {
+            unsafe { *eq_ptr.add(e_w) & (!0u64 << init_shift) }
+        } else {
+            0
+        };
+
+        while cursor < trailer_start {
+            while d_mask == 0 {
+                d_w += 1;
+                if d_w >= num_words {
+                    return Err(WireFramingError::MalformedTagField);
+                }
+                d_mask = unsafe { *delim_ptr.add(d_w) };
+            }
+            let delim_pos = (d_w << 6) + d_mask.trailing_zeros() as usize;
+            d_mask &= d_mask - 1;
+            if delim_pos >= trailer_start {
+                return Err(WireFramingError::MalformedTagField);
+            }
+
+            while e_mask == 0 {
+                e_w += 1;
+                if e_w >= num_words {
+                    return Err(WireFramingError::MalformedTagField);
+                }
+                e_mask = unsafe { *eq_ptr.add(e_w) };
+            }
+            let eq_pos = (e_w << 6) + e_mask.trailing_zeros() as usize;
+            if eq_pos <= cursor || eq_pos >= delim_pos {
+                return Err(WireFramingError::MalformedTagField);
+            }
+
+            let tag_num = unsafe { parse_tag_num_fast(base, cursor, eq_pos - cursor) }
+                .ok_or(WireFramingError::MalformedTagField)?;
+            let val = unsafe { raw.get_unchecked(eq_pos + 1..delim_pos) };
+
+            match tag_num {
+                35 => msg_type = val,
+                34 => msg_seq_num = parse_u64_swar(val).unwrap_or(0),
+                11 => cl_ord_id = val,
+                55 => symbol = val,
+                1 => account = val,
+                54 => side = val.first().copied().unwrap_or(0),
+                38 => order_qty = parse_u64_swar(val).unwrap_or(0),
+                44 => price_whole = parse_u64_swar_integer_part(val),
+                _ => {}
+            }
+
+            cursor = delim_pos + 1;
+            let next_w = cursor >> 6;
+            if next_w == e_w {
+                e_mask &= !0u64 << (cursor & 63);
+            } else {
+                e_w = next_w;
+                e_mask = if e_w < num_words {
+                    unsafe { *eq_ptr.add(e_w) & (!0u64 << (cursor & 63)) }
+                } else {
+                    0
+                };
+            }
+        }
+
+        Ok(FastFixOrderFields {
+            msg_type,
+            msg_seq_num,
+            cl_ord_id,
+            symbol,
+            account,
+            side,
+            order_qty,
+            price_whole,
             body_length: declared_body_len,
             checksum: declared_cs,
         })
@@ -423,16 +669,28 @@ impl<'a> FixWireView<'a> {
         str::from_utf8(unsafe { self.raw.get_unchecked(start..end) }).ok()
     }
 
-    /// Look up raw bytes for a tag with O(1) fast path for `11=ClOrdID` and `35=MsgType` (skips UTF-8 check).
+    /// O(1) direct index lookup helper for all 8 cached hot order-entry tags.
+    #[inline(always)]
+    fn hot_tag_idx(&self, tag: u32) -> u8 {
+        match tag {
+            11 => self.idx_cl_ord_id,
+            35 => self.idx_msg_type,
+            34 => self.idx_msg_seq,
+            38 => self.idx_order_qty,
+            44 => self.idx_price,
+            54 => self.idx_side,
+            55 => self.idx_symbol,
+            1 => self.idx_account,
+            _ => u8::MAX,
+        }
+    }
+
+    /// Look up raw bytes for a tag with O(1) fast path for all 8 core order-entry tags (skips UTF-8 check).
     #[inline]
     pub fn get_raw(&self, tag: u32) -> Option<&'a [u8]> {
-        if tag == 11 && self.idx_cl_ord_id != u8::MAX {
-            let ts = unsafe { self.tags.get_unchecked(self.idx_cl_ord_id as usize).assume_init() };
-            let start = ts.val_start as usize;
-            return Some(unsafe { self.raw.get_unchecked(start..start + ts.val_len as usize) });
-        }
-        if tag == 35 && self.idx_msg_type != u8::MAX {
-            let ts = unsafe { self.tags.get_unchecked(self.idx_msg_type as usize).assume_init() };
+        let hot = self.hot_tag_idx(tag);
+        if hot != u8::MAX {
+            let ts = unsafe { self.tags.get_unchecked(hot as usize).assume_init() };
             let start = ts.val_start as usize;
             return Some(unsafe { self.raw.get_unchecked(start..start + ts.val_len as usize) });
         }
@@ -446,14 +704,12 @@ impl<'a> FixWireView<'a> {
         None
     }
 
-    /// Look up a tag value as `&'a str` with O(1) fast path for `11=ClOrdID` and `35=MsgType`.
+    /// Look up a tag value as `&'a str` with O(1) fast path for all 8 core order-entry tags.
     #[inline]
     pub fn get_str(&self, tag: u32) -> Option<&'a str> {
-        if tag == 11 && self.idx_cl_ord_id != u8::MAX {
-            return self.get_str_at(self.idx_cl_ord_id as usize);
-        }
-        if tag == 35 && self.idx_msg_type != u8::MAX {
-            return self.get_str_at(self.idx_msg_type as usize);
+        let hot = self.hot_tag_idx(tag);
+        if hot != u8::MAX {
+            return self.get_str_at(hot as usize);
         }
         for i in 0..self.tag_count {
             let ts = unsafe { self.tags.get_unchecked(i).assume_init() };
@@ -466,21 +722,22 @@ impl<'a> FixWireView<'a> {
         None
     }
 
-    /// Look up an integer tag value (`34=MsgSeqNum`, `36=NewSeqNo`, `7=BeginSeqNo`, etc.).
+    /// Look up an integer tag value (`34=MsgSeqNum`, `38=OrderQty`, `44=Price`, etc.) via SWAR fast parser.
     #[inline]
     pub fn get_u64(&self, tag: u32) -> Option<u64> {
-        if tag == 34 && self.idx_msg_seq != u8::MAX {
-            let ts = unsafe { self.tags.get_unchecked(self.idx_msg_seq as usize).assume_init() };
+        let hot = self.hot_tag_idx(tag);
+        if hot != u8::MAX {
+            let ts = unsafe { self.tags.get_unchecked(hot as usize).assume_init() };
             let start = ts.val_start as usize;
             let end = start + ts.val_len as usize;
-            return parse_u64_ascii(unsafe { self.raw.get_unchecked(start..end) });
+            return parse_u64_swar(unsafe { self.raw.get_unchecked(start..end) });
         }
         for i in 0..self.tag_count {
             let ts = unsafe { self.tags.get_unchecked(i).assume_init() };
             if ts.tag == tag {
                 let start = ts.val_start as usize;
                 let end = start + ts.val_len as usize;
-                return parse_u64_ascii(unsafe { self.raw.get_unchecked(start..end) });
+                return parse_u64_swar(unsafe { self.raw.get_unchecked(start..end) });
             }
         }
         None
@@ -803,19 +1060,97 @@ fn memchr_byte(needle: u8, haystack: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+/// Track I5: Zero-stack-copy SWAR 8-Digit Parallel ASCII-to-`u64` converter.
+/// - `len == 8`: direct unaligned load -> 2-op digit check -> 3-multiply parallel decimal reduction (`~1.5 ns`).
+/// - `len 1..=7`: direct register unrolled conversion (0 stack copies, 0 `memcpy`!).
+/// - `len > 8`: 8-digit SWAR chunk + remaining digits cleanly.
 #[inline(always)]
-fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
-    if bytes.is_empty() {
+pub fn parse_u64_swar(bytes: &[u8]) -> Option<u64> {
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    match len {
+        0 => None,
+        1 => {
+            let d0 = unsafe { *ptr }.wrapping_sub(b'0');
+            if d0 > 9 { return None; }
+            Some(d0 as u64)
+        }
+        2 => {
+            let d0 = unsafe { *ptr }.wrapping_sub(b'0');
+            let d1 = unsafe { *ptr.add(1) }.wrapping_sub(b'0');
+            if (d0 > 9) | (d1 > 9) { return None; }
+            Some((d0 as u64) * 10 + (d1 as u64))
+        }
+        3 => {
+            let d0 = unsafe { *ptr }.wrapping_sub(b'0');
+            let d1 = unsafe { *ptr.add(1) }.wrapping_sub(b'0');
+            let d2 = unsafe { *ptr.add(2) }.wrapping_sub(b'0');
+            if (d0 > 9) | (d1 > 9) | (d2 > 9) { return None; }
+            Some((d0 as u64) * 100 + (d1 as u64) * 10 + (d2 as u64))
+        }
+        4..=7 => {
+            let mut acc = 0u64;
+            let mut i = 0;
+            while i < len {
+                let d = unsafe { *ptr.add(i) }.wrapping_sub(b'0');
+                if d > 9 {
+                    return None;
+                }
+                acc = acc * 10 + (d as u64);
+                i += 1;
+            }
+            Some(acc)
+        }
+        8 => parse_u64_swar8_unchecked_ptr(ptr),
+        _ => {
+            let mut acc = parse_u64_swar8_unchecked_ptr(ptr)?;
+            let mut i = 8;
+            while i < len {
+                let d = unsafe { *ptr.add(i) }.wrapping_sub(b'0');
+                if d > 9 {
+                    return None;
+                }
+                acc = acc.wrapping_mul(10).wrapping_add(d as u64);
+                i += 1;
+            }
+            Some(acc)
+        }
+    }
+}
+
+#[inline(always)]
+fn parse_u64_swar8_unchecked_ptr(ptr: *const u8) -> Option<u64> {
+    let w = unsafe { (ptr as *const u64).read_unaligned() }.to_le();
+    const HI_NIBBLE_MASK: u64 = 0xF0F0_F0F0_F0F0_F0F0;
+    const ASCII_ZERO_HI: u64 = 0x3030_3030_3030_3030;
+    const ADD_SIX: u64 = 0x0606_0606_0606_0606;
+    if (w & HI_NIBBLE_MASK) != ASCII_ZERO_HI
+        || ((w.wrapping_add(ADD_SIX)) & HI_NIBBLE_MASK) != ASCII_ZERO_HI
+    {
         return None;
     }
-    let mut acc: u64 = 0;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
+    let mut v = w & 0x0F0F_0F0F_0F0F_0F0F;
+    v = ((v.wrapping_mul(10)).wrapping_add(v >> 8)) & 0x00FF_00FF_00FF_00FF;
+    v = ((v.wrapping_mul(100)).wrapping_add(v >> 16)) & 0x0000_FFFF_0000_FFFF;
+    Some((v & 0xFFFF_FFFF).wrapping_mul(10_000).wrapping_add(v >> 32))
+}
+
+/// Parse whole integer portion of a FIX decimal price (e.g. `"58250.75"` -> `58250`) via SWAR.
+#[inline(always)]
+fn parse_u64_swar_integer_part(bytes: &[u8]) -> u64 {
+    let mut end = bytes.len();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'.' {
+            end = i;
+            break;
         }
-        acc = acc.wrapping_mul(10).wrapping_add((b - b'0') as u64);
     }
-    Some(acc)
+    parse_u64_swar(&bytes[..end]).unwrap_or(0)
+}
+
+#[inline(always)]
+fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
+    parse_u64_swar(bytes)
 }
 
 /// Builder for wire-level FIX 4.4 frames (`8=FIX.4.4\x019=...\x0110=...\x01`).

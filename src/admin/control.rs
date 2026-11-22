@@ -248,6 +248,13 @@ pub struct ControlPlaneState {
     pub drop_copy_drift_shares: Arc<AtomicU64>,
     /// Phase D5/D8: Current active VSR quorum fencing view epoch.
     pub vsr_view_epoch: Arc<AtomicU64>,
+    /// Track I8: Live Singularity / Horizon telemetry atomics (`0` locks, `0` allocs on hot path).
+    pub active_policy_id: Arc<AtomicU64>,
+    pub hawkes_intensity_e4: Arc<AtomicU64>,
+    pub vpin_e4: Arc<AtomicU64>,
+    pub entropy_e4: Arc<AtomicU64>,
+    pub lattice_orders_committed: Arc<AtomicU64>,
+    pub merkle_roots_sealed: Arc<AtomicU64>,
     /// Phase D8: Lock-free per-stage pipeline latency histograms.
     pub stage_histograms: Arc<[AtomicStageHistogram; NUM_PIPELINE_STAGES]>,
     pub session_registry: parking_lot_stub::RwLock<HashMap<u32, SessionInspectEntry>>,
@@ -292,6 +299,12 @@ impl ControlPlaneState {
             venue_connections_active: Arc::new(AtomicU64::new(1)),
             drop_copy_drift_shares: Arc::new(AtomicU64::new(0)),
             vsr_view_epoch: Arc::new(AtomicU64::new(1)),
+            active_policy_id: Arc::new(AtomicU64::new(1)),
+            hawkes_intensity_e4: Arc::new(AtomicU64::new(10_000)),
+            vpin_e4: Arc::new(AtomicU64::new(0)),
+            entropy_e4: Arc::new(AtomicU64::new(35_000)),
+            lattice_orders_committed: Arc::new(AtomicU64::new(0)),
+            merkle_roots_sealed: Arc::new(AtomicU64::new(0)),
             stage_histograms: Arc::new(std::array::from_fn(|_| AtomicStageHistogram::new())),
             session_registry: parking_lot_stub::RwLock::new(HashMap::new()),
             last_reproducer: parking_lot_stub::RwLock::new(None),
@@ -472,6 +485,50 @@ impl ControlPlaneState {
                     "stages": stages
                 });
                 HttpResponse::ok_json(payload.to_string())
+            }
+
+            ("GET", "/api/v1/singularity/status") => {
+                let payload = serde_json::json!({
+                    "sha256_hw_accelerated": crate::attestation::sha256_hw_accelerated(),
+                    "active_policy_id": self.active_policy_id.load(Ordering::Relaxed),
+                    "hawkes_intensity_e4": self.hawkes_intensity_e4.load(Ordering::Relaxed),
+                    "vpin_e4": self.vpin_e4.load(Ordering::Relaxed),
+                    "entropy_e4": self.entropy_e4.load(Ordering::Relaxed),
+                    "lattice_orders_committed": self.lattice_orders_committed.load(Ordering::Relaxed),
+                    "merkle_roots_sealed": self.merkle_roots_sealed.load(Ordering::Relaxed),
+                    "kill_switch_active": self.kill_switch_active.load(Ordering::Relaxed)
+                });
+                HttpResponse::ok_json(payload.to_string())
+            }
+
+            ("POST", "/api/v1/policy/compile") => {
+                if !self.verify_auth(auth_header) {
+                    return HttpResponse::unauthorized(
+                        "Valid admin Bearer token required to hot-swap policy VM",
+                    );
+                }
+                let next_id = self.active_policy_id.load(Ordering::Relaxed).wrapping_add(1);
+                match crate::horizon::nano_policy_vm::compile_policy_dsl(next_id, body) {
+                    Ok(prog) => {
+                        self.active_policy_id.store(next_id, Ordering::Release);
+                        let payload = serde_json::json!({
+                            "status": "VERIFIED_AND_ACTIVATED",
+                            "policy_id": next_id,
+                            "instruction_count": prog.len,
+                            "simd_prefilter_enabled": prog.simd_prefilter_enabled
+                        });
+                        HttpResponse::ok_json(payload.to_string())
+                    }
+                    Err(err) => HttpResponse {
+                        status_code: 400,
+                        content_type: "application/json",
+                        body: serde_json::json!({
+                            "status": "POLICY_VERIFICATION_REJECTED",
+                            "error": err
+                        })
+                        .to_string(),
+                    },
+                }
             }
 
             ("GET", "/api/v1/reproducer/export") => {
