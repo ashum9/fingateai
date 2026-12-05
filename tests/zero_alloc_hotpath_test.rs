@@ -37,7 +37,10 @@ use traffic_gateway::protocol::ouch5::{decode_ouch5_zero_copy, encode_ouch5_ente
 use traffic_gateway::protocol::sbe_ilink3::{decode_ilink3_zero_copy, encode_ilink3_new_order};
 use traffic_gateway::protocol::{normalize_fix_view, NormalizedOrderEvent, SIDE_BUY};
 use traffic_gateway::reconcile::{FastDropCopyReconciler, FastReconcileOutcome, ReconcileConfig};
-use traffic_gateway::risk::engine::{AccountRiskConfig, InstrumentRiskConfig, PreTradeRiskEngine};
+use traffic_gateway::risk::engine::{
+    compute_freeze_slice_plan, AccountRiskConfig, IndiaFoInstrumentGuard, InstrumentRiskConfig,
+    MwplBanBitset, PreTradeRiskEngine, RiskRejectionReason,
+};
 use traffic_gateway::risk::portfolio_greeks::{
     ContractGreeks, PortfolioGreekLimits, PortfolioGreeksEngine, SpanRiskArray,
 };
@@ -602,14 +605,15 @@ fn test_phase_d6_zero_heap_allocations_across_all_14_hot_paths() {
         assert_ne!(mac, [0u8; 32]);
     });
 
-    // 31. Track I3: Post-Quantum SIMD Ajtai-SIS Lattice Homomorphic Commitment + Verify (0 B!)
-    assert_zero_alloc("Singularity I3: Post-Quantum Lattice Homomorphic Commit + SIS Verify", || {
+    // 31. Track I3: Perfectly-Hiding 4-Lane Homomorphic Commit + SHA-256 Batch Binding Verify (0 B!)
+    assert_zero_alloc("Singularity I3: Oblivious Homomorphic Commit + SHA-256 Batch Seal", || {
         let lc = h5_obl.commit_hidden_order_lattice(582_000);
-        assert!(ObliviousTelemetryVault::verify_lattice_aggregate_audit(
+        let seal = h5_obl.seal_cumulative_audit();
+        assert!(ObliviousTelemetryVault::verify_sealed_batch_audit(
+            &seal,
             lc,
             h5_obl.lattice_exposure_sum,
             h5_obl.lattice_blinding_sum,
-            1u64 << 24,
         ));
     });
 
@@ -666,6 +670,76 @@ fn test_phase_d6_zero_heap_allocations_across_all_14_hot_paths() {
         assert!(dec.approved);
         sing_engine.on_order_completed_and_reclaim(99_001, 10, 0, 1, true);
     });
+
+    // 35. India F&O Guardrails: Freeze Qty + Hot-Swappable ArcSwap MWPL Bitset + LPP Band + Daily Logout Check (0 B!)
+    sing_engine.risk_engine.register_instrument(
+        99,
+        InstrumentRiskConfig {
+            max_order_qty: 10_000,
+            max_order_notional: 50_000_000_000,
+            price_collar_bps: 1_000,
+            reference_price: 58_200,
+        },
+    );
+    sing_engine.risk_engine.register_india_fo_guard(
+        1,
+        IndiaFoInstrumentGuard {
+            freeze_qty: 1_800,
+            allow_freeze_split: true,
+            lpp_reference_price: 58_200,
+            lpp_band_bps: 200,
+            exec_range_min_price: 50_000,
+            exec_range_max_price: 65_000,
+        },
+    );
+    sing_engine.daily_logout_cfg.enabled = true;
+    sing_engine.complete_daily_reauthentication(20_500);
+    // Hot-swap MWPL ban bitset on cold path before entering 0 B hot-path check
+    sing_engine
+        .risk_engine
+        .hot_swap_mwpl_ban_list(MwplBanBitset::from_banned_symbols(1, &[99]));
+    assert_zero_alloc(
+        "India F&O Guardrails: FreezeQty + ArcSwap MWPL Bitset + LPP + Daily Pre-Open Hook",
+        || {
+            assert_eq!(compute_freeze_slice_plan(3_750, 1_800), (2, 150));
+            assert_eq!(
+                sing_engine
+                    .risk_engine
+                    .check_order_slot(0, 99_101, 1, true, 58_200, 1_801, 1_010_000_000),
+                Err(RiskRejectionReason::FreezeQuantityExceeded {
+                    freeze_qty: 1_800,
+                    requested: 1_801,
+                    allow_split: true,
+                })
+            );
+            assert!(matches!(
+                sing_engine
+                    .risk_engine
+                    .check_order_slot(0, 99_102, 1, true, 60_500, 10, 1_010_000_000),
+                Err(RiskRejectionReason::LppExecutionRangeBreached { .. })
+            ));
+            assert_eq!(
+                sing_engine
+                    .risk_engine
+                    .check_order_slot(0, 99_103, 99, true, 58_200, 10, 1_010_000_000),
+                Err(RiskRejectionReason::MwplBanListActive { symbol_id: 99 })
+            );
+            // Non-banned symbol passing freeze + LPP + MWPL bitset check
+            assert!(sing_engine
+                .risk_engine
+                .check_order_slot(0, 99_104, 1, true, 58_200, 75, 1_010_000_000)
+                .is_ok());
+            sing_engine
+                .risk_engine
+                .rollback_order_slot(0, 1, 99_104, 58_200, 75);
+            // Daily pre-open logout check (0 B!)
+            let mut fired = false;
+            assert!(!sing_engine.evaluate_daily_preopen_logout(20_500 * 86_400 + 20_000, |_| {
+                fired = true;
+            }));
+            assert!(!fired);
+        },
+    );
 
     let _ = sing_engine.wal.shutdown_and_sync();
     let _ = async_wal.shutdown_and_sync();

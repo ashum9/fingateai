@@ -248,17 +248,14 @@ impl OrderLifecycleFsm {
             return false;
         }
         let active_key = self.slots[slot_idx].active_cl_ord_id_hash;
-        let had_pending = self.slots[slot_idx].has_pending;
         if active_key != 0 {
             self.index_remove(active_key);
         }
-        if had_pending {
-            let pending_key = self.pending_ext[slot_idx].pending_cl_ord_id_hash;
-            if pending_key != 0 {
-                self.index_remove(pending_key);
-            }
-            self.pending_ext[slot_idx] = OrderPendingExt::default();
+        let pending_key = self.pending_ext[slot_idx].pending_cl_ord_id_hash;
+        if pending_key != 0 && pending_key != active_key {
+            self.index_remove(pending_key);
         }
+        self.pending_ext[slot_idx] = OrderPendingExt::default();
         self.slots[slot_idx] = OrderRecordSlot::default();
         self.next_alloc_cursor = slot_idx;
         true
@@ -442,10 +439,13 @@ impl OrderLifecycleFsm {
             slot.leaves_qty = rem_old;
             if worst_rem == 0 {
                 // Race condition: both old & pending quantities completely filled before Replace Ack!
+                // Retain `pending_cl_ord_id_hash` in `pending_ext` until `reclaim_terminal` so a late
+                // `on_replace_ack(new_id)` resolves as `race_absorbed: true` and reclaim cleans both keys.
                 slot.working_qty = max_possible_qty;
                 slot.leaves_qty = 0;
                 slot.has_pending = false;
-                self.pending_ext[slot_idx] = OrderPendingExt::default();
+                self.pending_ext[slot_idx].pending_qty = 0;
+                self.pending_ext[slot_idx].pending_price = 0;
                 (0, OrderState::Filled)
             } else {
                 (worst_rem, OrderState::PendingReplace)
@@ -505,8 +505,10 @@ impl OrderLifecycleFsm {
         }
 
         let old_reserved = slot.reserved_exposure_qty;
+        let old_active_key = slot.active_cl_ord_id_hash;
         let ext = &mut self.pending_ext[slot_idx];
-        slot.active_cl_ord_id_hash = ext.pending_cl_ord_id_hash;
+        let new_active_key = ext.pending_cl_ord_id_hash;
+        slot.active_cl_ord_id_hash = new_active_key;
         slot.working_qty = ext.pending_qty;
         slot.working_price = ext.pending_price;
         slot.has_pending = false;
@@ -526,6 +528,9 @@ impl OrderLifecycleFsm {
         let state = slot.state;
         let working_qty = slot.working_qty;
         let cum_qty = slot.cum_qty;
+        if old_active_key != 0 && old_active_key != new_active_key {
+            self.index_remove(old_active_key);
+        }
         let exposure_delta = self.apply_reserved_delta(old_reserved, new_leaves);
 
         Ok(FsmTransition {
@@ -567,6 +572,8 @@ impl OrderLifecycleFsm {
         }
 
         let old_reserved = slot.reserved_exposure_qty;
+        let active_key = slot.active_cl_ord_id_hash;
+        let pending_key = self.pending_ext[slot_idx].pending_cl_ord_id_hash;
         slot.has_pending = false;
         self.pending_ext[slot_idx] = OrderPendingExt::default();
 
@@ -584,6 +591,9 @@ impl OrderLifecycleFsm {
         let state = slot.state;
         let working_qty = slot.working_qty;
         let cum_qty = slot.cum_qty;
+        if pending_key != 0 && pending_key != active_key {
+            self.index_remove(pending_key);
+        }
         let exposure_delta = self.apply_reserved_delta(old_reserved, new_leaves);
 
         Ok(FsmTransition {
@@ -638,7 +648,9 @@ impl OrderLifecycleFsm {
 
         let old_reserved = slot.reserved_exposure_qty;
         slot.has_pending = false;
-        self.pending_ext[slot_idx] = OrderPendingExt::default();
+        // Retain `pending_cl_ord_id_hash` until `reclaim_terminal` so late 35=9 absorbs cleanly and reclaim cleans both keys.
+        self.pending_ext[slot_idx].pending_qty = 0;
+        self.pending_ext[slot_idx].pending_price = 0;
         slot.leaves_qty = 0;
         slot.reserved_exposure_qty = 0;
         slot.state = OrderState::Canceled;
@@ -707,6 +719,29 @@ impl OrderLifecycleFsm {
         }
         if sum_reserved != self.total_reserved_exposure_qty {
             return Err("I9 violation: global total_reserved_exposure_qty drift");
+        }
+        self.verify_index_integrity()
+    }
+
+    /// Formally verify that every occupied hash index entry references a live slot owning that key
+    /// (catches orphaned `35=G` replace / cancel keys before slot recycling can alias orders).
+    pub fn verify_index_integrity(&self) -> Result<(), &'static str> {
+        for entry in &self.index {
+            if !entry.occupied {
+                continue;
+            }
+            let sidx = entry.slot_idx as usize;
+            if sidx >= self.slots.len() {
+                return Err("OMS index violation: out-of-bounds slot_idx");
+            }
+            let slot = &self.slots[sidx];
+            if slot.state == OrderState::Empty {
+                return Err("OMS index violation: orphaned key points to Empty slot");
+            }
+            let pending_key = self.pending_ext[sidx].pending_cl_ord_id_hash;
+            if slot.active_cl_ord_id_hash != entry.key_hash && pending_key != entry.key_hash {
+                return Err("OMS index violation: orphaned key does not match slot active or pending ID");
+            }
         }
         Ok(())
     }

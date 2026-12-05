@@ -1,7 +1,7 @@
 //! Month 2, Week 3: NSE / BSE India SEBI Conformance Digital Twin (`NseIndiaTwin`).
 //!
 //! Emulates Indian Exchange (NSE/BSE) algo connectivity under the mandatory
-//! **SEBI Algorithmic Trading Circular (`SEBI/HO/MIRSD/MIRSD-PoD/P/CIR/2025/132`)**:
+//! **SEBI Algorithmic Trading Circular (`SEBI/HO/MIRSD/MIRSD-PoD/P/CIR/2025/0000013`, Feb 4, 2025)**:
 //! 1. Mandatory `AlgoID (1001)` tag enforcement on every order. Unregistered or missing AlgoIDs
 //!    trigger immediate regulatory rejection (`35=8, OrdStatus=8, Text="SEBI: Missing AlgoID"`).
 //! 2. 10 Orders Per Second (OPS) rate-limit circuit breaker per AlgoID.
@@ -105,7 +105,7 @@ impl NseIndiaTwin {
                 vec![b.finish_soh_bytes(false, false)]
             }
             "D" => {
-                // NewOrderSingle -> Enforce SEBI Circular 2025/132
+                // NewOrderSingle -> Enforce SEBI Circular SEBI/HO/MIRSD/MIRSD-PoD/P/CIR/2025/0000013 (Feb 4, 2025)
                 let cl_ord_id = view.get_str(11).unwrap_or("ORD-UNKNOWN").to_string();
                 let algo_id_opt = view.get_str(SEBI_ALGO_TAG);
 

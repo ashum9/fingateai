@@ -121,24 +121,38 @@ fn test_i3_post_quantum_lattice_homomorphic_commitment_and_sis_binding() {
     assert_eq!(public_sum, vault.lattice_aggregate);
     assert_eq!(vault.lattice_exposure_sum, true_exposure);
 
-    // Max valid blinding norm for 1,000 orders = 1_000 * 2^20
-    let max_norm = 1_000u64 * (1u64 << 20);
+    // Full-field uniform F_{2^61-1}^4 blinding (perfect information-theoretic hiding) + 256-bit SHA-256 binding seal!
+    let max_norm = traffic_gateway::horizon::oblivious_vault::LATTICE_FULL_FIELD_BLIND_MAX;
+    let seal = vault.seal_cumulative_audit();
+    assert!(vault.sealed_batches_count >= 15);
     assert!(ObliviousTelemetryVault::verify_lattice_aggregate_audit(
         public_sum,
         vault.lattice_exposure_sum,
         vault.lattice_blinding_sum,
         max_norm,
     ));
+    assert!(ObliviousTelemetryVault::verify_sealed_batch_audit(
+        &seal,
+        public_sum,
+        vault.lattice_exposure_sum,
+        vault.lattice_blinding_sum,
+    ));
 
-    // 1. Omitting even $1 of exposure fails lattice verification!
+    // 1. Omitting even $1 of exposure fails BOTH homomorphic and sealed verification!
     assert!(!ObliviousTelemetryVault::verify_lattice_aggregate_audit(
         public_sum,
         vault.lattice_exposure_sum - 1,
         vault.lattice_blinding_sum,
         max_norm,
     ));
+    assert!(!ObliviousTelemetryVault::verify_sealed_batch_audit(
+        &seal,
+        public_sum,
+        vault.lattice_exposure_sum - 1,
+        vault.lattice_blinding_sum,
+    ));
 
-    // 2. Norm-bound SIS enforcement rejects oversized blinding vectors!
+    // 2. Out-of-field blinding vector rejected!
     let mut oversized_r = vault.lattice_blinding_sum;
     oversized_r[0] = max_norm + 1;
     assert!(!ObliviousTelemetryVault::verify_lattice_aggregate_audit(
@@ -492,11 +506,13 @@ fn test_i8_unified_12_stage_singularity_engine_and_admin_endpoints() {
     }
     assert!(sealed_root.is_some());
     assert_eq!(engine.merkle_roots_sealed, 1);
-    assert!(ObliviousTelemetryVault::verify_lattice_aggregate_audit(
+    let audit_seal = engine.oblivious_vault.seal_cumulative_audit();
+    assert_eq!(engine.oblivious_vault.sealed_batches_count, 1);
+    assert!(ObliviousTelemetryVault::verify_sealed_batch_audit(
+        &audit_seal,
         public_lattice_sum,
         engine.oblivious_vault.lattice_exposure_sum,
         engine.oblivious_vault.lattice_blinding_sum,
-        64 * (1u64 << 20),
     ));
 
     // 2. Live Hot-Swap DSL Policy VM blocks qty > 10 immediately!

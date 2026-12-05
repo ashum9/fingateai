@@ -62,6 +62,19 @@ module fingate_edge_gatekeeper (
     logic [63:0] cycle_counter, win_start_cycle;
     logic [31:0] win_ops_count;
 
+    // Combinational Stage 3 datapath signals (IEEE 1800 SystemVerilog / Verilator / Vivado compliant)
+    logic [127:0] s2_notional_128;
+    logic         win_expired;
+    logic         s3_will_pass;
+
+    always_comb begin
+        s2_notional_128 = {64'd0, s2_qty} * {64'd0, s2_price};
+        win_expired     = (s2_gcra_win_cycles != 32'd0) &&
+                          ((cycle_counter - win_start_cycle) >= {32'd0, s2_gcra_win_cycles});
+        s3_will_pass    = s3_valid && !s3_kill_hit && !s3_qty_hit &&
+                          !s3_collar_hit && !s3_notional_hit && !s3_gcra_hit;
+    end
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             s1_valid <= 1'b0;
@@ -100,22 +113,26 @@ module fingate_edge_gatekeeper (
             s2_gcra_max_ops    <= s1_gcra_max_ops;
             s2_gcra_win_cycles <= s1_gcra_win_cycles;
 
-            // ---------------- Stage 3: DSP Notional & GCRA Counter ----------------
+            // ---------------- Stage 3: 128-Bit DSP Notional & GCRA Window Check ----------------
             s3_valid        <= s2_valid;
             s3_kill_hit     <= s2_kill_hit;
             s3_qty_hit      <= s2_qty_hit;
             s3_collar_hit   <= s2_collar_hit;
-            s3_notional_hit <= ((s2_qty * s2_price) > s2_max_notional);
+            s3_notional_hit <= (s2_notional_128 > {64'd0, s2_max_notional});
             s3_qty          <= s2_qty;
             s3_price        <= s2_price;
 
-            if (s2_gcra_win_cycles != 32'd0 &&
-                (cycle_counter - win_start_cycle) >= {32'd0, s2_gcra_win_cycles}) begin
+            if (win_expired) begin
                 win_start_cycle <= cycle_counter;
-                win_ops_count   <= 32'd0;
+                win_ops_count   <= s3_will_pass ? 32'd1 : 32'd0;
                 s3_gcra_hit     <= 1'b0;
             end else begin
-                s3_gcra_hit <= (s2_gcra_max_ops != 32'd0 && win_ops_count >= s2_gcra_max_ops);
+                // Account for any in-flight Stage 3 order passing on this same edge (zero 1-cycle hazard!)
+                s3_gcra_hit <= (s2_gcra_max_ops != 32'd0) &&
+                               ((win_ops_count + (s3_will_pass ? 32'd1 : 32'd0)) >= s2_gcra_max_ops);
+                if (s3_will_pass) begin
+                    win_ops_count <= win_ops_count + 32'd1;
+                end
             end
 
             // ---------------- Stage 4: AXI4-Stream Output Gate ----------------
@@ -147,7 +164,6 @@ module fingate_edge_gatekeeper (
             end else begin
                 axis_out_tvalid  <= 1'b1;
                 axis_out_verdict <= VERDICT_PASS;
-                win_ops_count    <= win_ops_count + 32'd1;
             end
         end
     end

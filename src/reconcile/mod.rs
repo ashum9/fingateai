@@ -1019,4 +1019,21 @@ impl FastDropCopyReconciler {
         }
         0
     }
+
+    /// Periodic tick: re-evaluates 100ms drift timeouts across all tracked symbol books.
+    /// Returns `(kill_switch_tripped, max_observed_drift_shares)`.
+    pub fn check_drift_timeouts_fast(&mut self, now_ns: u64) -> (bool, u64) {
+        let mut max_drift = 0u64;
+        for bidx in 0..self.books.len() {
+            if self.books[bidx].occupied {
+                let d = (self.books[bidx].internal_net_pos - self.books[bidx].drop_copy_net_pos)
+                    .unsigned_abs();
+                if d > max_drift {
+                    max_drift = d;
+                }
+                self.evaluate_book_fast(bidx, now_ns);
+            }
+        }
+        (self.kill_switch_tripped, max_drift)
+    }
 }

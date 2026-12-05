@@ -95,7 +95,9 @@ pub fn normalize_fix_view(
         _ => SIDE_BUY,
     };
     let qty = view.get_u64(38).unwrap_or(0);
-    let price_ticks = view.get_u64(44).unwrap_or(0) as i64;
+    // Scale FIX Tag 44 (Price) cleanly to fixed-point 1e-4 ticks (matching OUCH 5.0 & BOE3)
+    // so decimal prices like "185.50" never silently truncate to 0.
+    let price_ticks = view.get_fixed_e4(44).unwrap_or(0) as i64;
     let algo_id_hash = view
         .get_str(1001)
         .map(|s| fnv1a_64(s.as_bytes()))

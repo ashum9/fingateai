@@ -92,10 +92,67 @@ def fnv1a_64(data: bytes) -> int:
     return h
 
 
-class FinGateShmClient:
-    """Zero-copy POSIX shared-memory client for Python trading strategies & AI bots."""
+def _discover_native_lib(lib_path=None):
+    """Locate FinGate's compiled C-ABI shared library for hardware Release/Acquire atomics."""
+    candidates = []
+    if lib_path:
+        candidates.append(lib_path)
+    env_path = os.environ.get("FINGATE_CDYLIB_PATH")
+    if env_path:
+        candidates.append(env_path)
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    candidates.append(os.path.join(repo_root, "target", "release", f"libtraffic_gateway.{ext}"))
+    candidates.append(os.path.join(repo_root, "target", "debug", f"libtraffic_gateway.{ext}"))
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            try:
+                lib = ctypes.CDLL(cand)
+                lib.fingate_shm_connect.argtypes = [ctypes.c_char_p]
+                lib.fingate_shm_connect.restype = ctypes.c_void_p
+                lib.fingate_shm_submit_order.argtypes = [ctypes.c_void_p, ctypes.POINTER(NormalizedOrderEvent)]
+                lib.fingate_shm_submit_order.restype = ctypes.c_int
+                lib.fingate_shm_poll_verdict.argtypes = [ctypes.c_void_p, ctypes.POINTER(ShmOrderVerdict)]
+                lib.fingate_shm_poll_verdict.restype = ctypes.c_int
+                lib.fingate_shm_pulse_heartbeat.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+                lib.fingate_shm_pulse_heartbeat.restype = None
+                lib.fingate_shm_close.argtypes = [ctypes.c_void_p]
+                lib.fingate_shm_close.restype = None
+                lib.fingate_stamped_shm_open.argtypes = [ctypes.c_char_p]
+                lib.fingate_stamped_shm_open.restype = ctypes.c_void_p
+                lib.fingate_stamped_shm_submit_order.argtypes = [ctypes.c_void_p, ctypes.POINTER(NormalizedOrderEvent)]
+                lib.fingate_stamped_shm_submit_order.restype = ctypes.c_int
+                lib.fingate_stamped_shm_poll_verdict.argtypes = [ctypes.c_void_p, ctypes.POINTER(ShmOrderVerdict)]
+                lib.fingate_stamped_shm_poll_verdict.restype = ctypes.c_int
+                lib.fingate_stamped_shm_close.argtypes = [ctypes.c_void_p]
+                lib.fingate_stamped_shm_close.restype = None
+                return lib
+            except OSError:
+                continue
+    return None
 
-    def __init__(self, shm_path: str):
+
+class FinGateShmClient:
+    """Zero-copy POSIX shared-memory client for Python trading strategies & AI bots.
+
+    Automatically binds FinGate's native Rust C-ABI shared library (`libtraffic_gateway`) when
+    available for strict ARM64/x86 Release/Acquire memory ordering; falls back to zero-dependency
+    stdlib `mmap` when running without compiled native artifacts.
+    """
+
+    def __init__(self, shm_path: str, lib_path: str = None, prefer_native: bool = True):
+        self._native_lib = _discover_native_lib(lib_path) if prefer_native else None
+        self._native_handle = None
+        self._fd = None
+        self._mm = None
+
+        if self._native_lib is not None:
+            handle = self._native_lib.fingate_shm_connect(shm_path.encode("utf-8"))
+            if handle:
+                self._native_handle = handle
+                return
+            self._native_lib = None
+
         self._fd = os.open(shm_path, os.O_RDWR)
         self._mm = mmap.mmap(self._fd, SHM_LAYOUT_SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
         magic = self._mm[0:8]
@@ -106,7 +163,14 @@ class FinGateShmClient:
         struct.pack_into("<I", self._mm, OFFSET_POD_PID, os.getpid())
         self._usize_fmt = "<Q" if ctypes.sizeof(ctypes.c_size_t) == 8 else "<I"
 
+    @property
+    def uses_native_atomics(self) -> bool:
+        return self._native_handle is not None
+
     def pulse_heartbeat(self) -> None:
+        if self._native_handle is not None:
+            self._native_lib.fingate_shm_pulse_heartbeat(self._native_handle, time.monotonic_ns())
+            return
         struct.pack_into("<Q", self._mm, OFFSET_POD_HEARTBEAT_TSC, time.monotonic_ns())
 
     def submit_order(
@@ -121,11 +185,6 @@ class FinGateShmClient:
         pod_slot: int = 0,
         algo_id: int = 0,
     ) -> int:
-        tail = struct.unpack_from(self._usize_fmt, self._mm, OFFSET_REQ_TAIL)[0]
-        head = struct.unpack_from(self._usize_fmt, self._mm, OFFSET_REQ_HEAD)[0]
-        if (tail - head) >= SHM_RING_CAP - 1:
-            raise BufferError("FinGate SHM request ring full")
-
         cl_hash = fnv1a_64(cl_ord_id.encode("ascii"))
         ev = NormalizedOrderEvent(
             cl_ord_id_hash=cl_hash,
@@ -142,12 +201,28 @@ class FinGateShmClient:
             protocol_id=6,
             flags=0,
         )
+        if self._native_handle is not None:
+            rc = self._native_lib.fingate_shm_submit_order(self._native_handle, ctypes.byref(ev))
+            if rc != 0:
+                raise BufferError("FinGate SHM request ring full")
+            return cl_hash
+
+        tail = struct.unpack_from(self._usize_fmt, self._mm, OFFSET_REQ_TAIL)[0]
+        head = struct.unpack_from(self._usize_fmt, self._mm, OFFSET_REQ_HEAD)[0]
+        if (tail - head) >= SHM_RING_CAP - 1:
+            raise BufferError("FinGate SHM request ring full")
+
         slot_offset = OFFSET_REQ_SLOTS + (tail & SHM_RING_MASK) * 64
         self._mm[slot_offset : slot_offset + 64] = bytes(ev)
         struct.pack_into(self._usize_fmt, self._mm, OFFSET_REQ_TAIL, tail + 1)
         return cl_hash
 
     def poll_verdict(self):
+        if self._native_handle is not None:
+            v = ShmOrderVerdict()
+            rc = self._native_lib.fingate_shm_poll_verdict(self._native_handle, ctypes.byref(v))
+            return v if rc == 1 else None
+
         head = struct.unpack_from(self._usize_fmt, self._mm, OFFSET_RESP_HEAD)[0]
         tail = struct.unpack_from(self._usize_fmt, self._mm, OFFSET_RESP_TAIL)[0]
         if head == tail:
@@ -166,12 +241,71 @@ class FinGateShmClient:
         return None
 
     def close(self) -> None:
+        if getattr(self, "_native_handle", None) is not None:
+            self._native_lib.fingate_shm_close(self._native_handle)
+            self._native_handle = None
         if hasattr(self, "_mm") and self._mm is not None:
             self._mm.close()
             self._mm = None
         if hasattr(self, "_fd") and self._fd is not None:
             os.close(self._fd)
             self._fd = None
+
+
+class FinGateStampedShmClient:
+    """Native C-ABI client for 128B single-MESI sequence-stamped SHM (`FGSHM002`)."""
+
+    def __init__(self, shm_path: str, lib_path: str = None):
+        self._lib = _discover_native_lib(lib_path)
+        if self._lib is None:
+            raise RuntimeError("Compiled libtraffic_gateway C-ABI library is required for FGSHM002")
+        handle = self._lib.fingate_stamped_shm_open(shm_path.encode("utf-8"))
+        if not handle:
+            raise OSError(f"Failed to open FGSHM002 stamped channel: {shm_path}")
+        self._handle = handle
+
+    def submit_order(
+        self,
+        cl_ord_id: str,
+        price_ticks: int,
+        qty: int,
+        side: int = SIDE_BUY,
+        action: int = ACTION_NEW,
+        account_slot: int = 0,
+        symbol_slot: int = 1,
+        pod_slot: int = 0,
+        algo_id: int = 0,
+    ) -> int:
+        cl_hash = fnv1a_64(cl_ord_id.encode("ascii"))
+        ev = NormalizedOrderEvent(
+            cl_ord_id_hash=cl_hash,
+            orig_cl_ord_id_hash=0,
+            price_ticks=price_ticks,
+            qty=qty,
+            algo_id_hash=algo_id,
+            ingress_tsc=time.monotonic_ns(),
+            account_slot=account_slot,
+            symbol_slot=symbol_slot,
+            pod_slot=pod_slot,
+            side=side,
+            action=action,
+            protocol_id=6,
+            flags=0,
+        )
+        rc = self._lib.fingate_stamped_shm_submit_order(self._handle, ctypes.byref(ev))
+        if rc != 0:
+            raise BufferError("FinGate FGSHM002 request ring full")
+        return cl_hash
+
+    def poll_verdict(self):
+        v = ShmOrderVerdict()
+        rc = self._lib.fingate_stamped_shm_poll_verdict(self._handle, ctypes.byref(v))
+        return v if rc == 1 else None
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.fingate_stamped_shm_close(self._handle)
+            self._handle = None
 
 
 def _run_self_test() -> int:
@@ -191,13 +325,17 @@ def _run_self_test() -> int:
         client = FinGateShmClient(path)
         client.pulse_heartbeat()
         cl_hash = client.submit_order("PY-BOT-001", price_ticks=95_000, qty=25, side=SIDE_BUY)
-        # Verify order bytes landed at exact offset 320
-        raw_ev = NormalizedOrderEvent.from_buffer_copy(client._mm[OFFSET_REQ_SLOTS : OFFSET_REQ_SLOTS + 64])
+        # Verify order bytes landed at exact offset 320 (independent mmap check works for both native & fallback!)
+        with open(path, "rb") as vf:
+            vmm = mmap.mmap(vf.fileno(), SHM_LAYOUT_SIZE, access=mmap.ACCESS_READ)
+            raw_ev = NormalizedOrderEvent.from_buffer_copy(vmm[OFFSET_REQ_SLOTS : OFFSET_REQ_SLOTS + 64])
+            vmm.close()
         assert raw_ev.cl_ord_id_hash == cl_hash
         assert raw_ev.price_ticks == 95_000
         assert raw_ev.qty == 25
+        backend = "native-C-ABI-atomics" if client.uses_native_atomics else "python-mmap"
         client.close()
-        print("OK: FinGate Python SHM SDK ABI (64B event, 64B verdict, 33088B layout) verified.")
+        print(f"OK: FinGate Python SHM SDK ABI ({backend}, 64B event, 64B verdict, 33088B layout) verified.")
         return 0
     finally:
         if os.path.exists(path):

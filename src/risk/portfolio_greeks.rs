@@ -114,7 +114,23 @@ impl Default for PortfolioGreekState {
     }
 }
 
-/// SIMD 16-lane vector add + min extraction: `out[i] = a[i] + b[i]` and `min_i(out[i])`.
+impl PortfolioGreekState {
+    /// Returns worst-case SPAN P&L across filled portfolio and both one-sided working corners (`0 B` alloc).
+    #[inline(always)]
+    pub fn worst_span_loss(&self) -> i32 {
+        let (_, w_buy) = add_span_and_min_simd(&self.portfolio_span, &self.working_buy_span);
+        let (_, w_sell) = add_span_and_min_simd(&self.portfolio_span, &self.working_sell_span);
+        let mut w_filled = self.portfolio_span.scenarios[0];
+        for &v in &self.portfolio_span.scenarios[1..] {
+            if v < w_filled {
+                w_filled = v;
+            }
+        }
+        w_filled.min(w_buy).min(w_sell)
+    }
+}
+
+/// SIMD 16-lane saturating vector add + min extraction: `out[i] = a[i].saturating_add(b[i])` and `min_i(out[i])`.
 #[inline(always)]
 pub fn add_span_and_min_simd(a: &SpanRiskArray, b: &SpanRiskArray) -> (SpanRiskArray, i32) {
     #[cfg(target_arch = "aarch64")]
@@ -125,10 +141,10 @@ pub fn add_span_and_min_simd(a: &SpanRiskArray, b: &SpanRiskArray) -> (SpanRiskA
         let b_ptr = b.scenarios.as_ptr();
         let o_ptr = out.scenarios.as_mut_ptr();
 
-        let p0 = vaddq_s32(vld1q_s32(a_ptr), vld1q_s32(b_ptr));
-        let p1 = vaddq_s32(vld1q_s32(a_ptr.add(4)), vld1q_s32(b_ptr.add(4)));
-        let p2 = vaddq_s32(vld1q_s32(a_ptr.add(8)), vld1q_s32(b_ptr.add(8)));
-        let p3 = vaddq_s32(vld1q_s32(a_ptr.add(12)), vld1q_s32(b_ptr.add(12)));
+        let p0 = vqaddq_s32(vld1q_s32(a_ptr), vld1q_s32(b_ptr));
+        let p1 = vqaddq_s32(vld1q_s32(a_ptr.add(4)), vld1q_s32(b_ptr.add(4)));
+        let p2 = vqaddq_s32(vld1q_s32(a_ptr.add(8)), vld1q_s32(b_ptr.add(8)));
+        let p3 = vqaddq_s32(vld1q_s32(a_ptr.add(12)), vld1q_s32(b_ptr.add(12)));
 
         vst1q_s32(o_ptr, p0);
         vst1q_s32(o_ptr.add(4), p1);
@@ -154,9 +170,9 @@ pub fn add_span_and_min_simd(a: &SpanRiskArray, b: &SpanRiskArray) -> (SpanRiskA
     }
 }
 
-/// SIMD 16-scenario SPAN projection:
-/// Computes `out[i] = current[i] + signed_qty * contract[i]` across all 16 scenarios
-/// and returns `(projected_array, min_scenario_pnl)` in `< 15 ns` (0 heap allocations).
+/// SIMD 16-scenario overflow-safe saturating SPAN projection:
+/// Computes `out[i] = clamp_i32(current[i] as i64 + (signed_qty as i64) * (contract[i] as i64))`
+/// across all 16 scenarios and returns `(projected_array, min_scenario_pnl)` (`0` heap allocs).
 #[inline(always)]
 pub fn eval_span_projected_min_simd(
     current: &SpanRiskArray,
@@ -170,16 +186,25 @@ pub fn eval_span_projected_min_simd(
         let c_ptr = current.scenarios.as_ptr();
         let k_ptr = contract.scenarios.as_ptr();
         let o_ptr = out.scenarios.as_mut_ptr();
+        let vq = vdup_n_s32(signed_qty);
 
-        let p0 = vmlaq_n_s32(vld1q_s32(c_ptr), vld1q_s32(k_ptr), signed_qty);
-        let p1 = vmlaq_n_s32(vld1q_s32(c_ptr.add(4)), vld1q_s32(k_ptr.add(4)), signed_qty);
-        let p2 = vmlaq_n_s32(vld1q_s32(c_ptr.add(8)), vld1q_s32(k_ptr.add(8)), signed_qty);
-        let p3 = vmlaq_n_s32(vld1q_s32(c_ptr.add(12)), vld1q_s32(k_ptr.add(12)), signed_qty);
+        // Widening 32x32->64 multiply-add + saturating narrow back to i32 prevents wrap-around bypass!
+        macro_rules! sat_mla_4 {
+            ($off:expr) => {{
+                let c = vld1q_s32(c_ptr.add($off));
+                let k = vld1q_s32(k_ptr.add($off));
+                let lo64 = vqaddq_s64(vmovl_s32(vget_low_s32(c)), vmull_s32(vget_low_s32(k), vq));
+                let hi64 = vqaddq_s64(vmovl_high_s32(c), vmull_high_s32(k, vdupq_n_s32(signed_qty)));
+                let res = vqmovn_high_s64(vqmovn_s64(lo64), hi64);
+                vst1q_s32(o_ptr.add($off), res);
+                res
+            }};
+        }
 
-        vst1q_s32(o_ptr, p0);
-        vst1q_s32(o_ptr.add(4), p1);
-        vst1q_s32(o_ptr.add(8), p2);
-        vst1q_s32(o_ptr.add(12), p3);
+        let p0 = sat_mla_4!(0);
+        let p1 = sat_mla_4!(4);
+        let p2 = sat_mla_4!(8);
+        let p3 = sat_mla_4!(12);
 
         let m01 = vminq_s32(p0, p1);
         let m23 = vminq_s32(p2, p3);
@@ -189,26 +214,16 @@ pub fn eval_span_projected_min_simd(
     }
 
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    unsafe {
-        use core::arch::x86_64::*;
+    {
+        // Overflow-safe widened i64 computation (auto-vectorized cleanly on AVX2, immune to i32 wrap)
         let mut out = SpanRiskArray { scenarios: [0; 16] };
-        let qv = _mm256_set1_epi32(signed_qty);
-        let c0 = _mm256_loadu_si256(current.scenarios.as_ptr() as *const __m256i);
-        let k0 = _mm256_loadu_si256(contract.scenarios.as_ptr() as *const __m256i);
-        let p0 = _mm256_add_epi32(c0, _mm256_mullo_epi32(k0, qv));
-
-        let c1 = _mm256_loadu_si256(current.scenarios.as_ptr().add(8) as *const __m256i);
-        let k1 = _mm256_loadu_si256(contract.scenarios.as_ptr().add(8) as *const __m256i);
-        let p1 = _mm256_add_epi32(c1, _mm256_mullo_epi32(k1, qv));
-
-        _mm256_storeu_si256(out.scenarios.as_mut_ptr() as *mut __m256i, p0);
-        _mm256_storeu_si256(out.scenarios.as_mut_ptr().add(8) as *mut __m256i, p1);
-
-        let m8 = _mm256_min_epi32(p0, p1);
-        let mut tmp = [0i32; 8];
-        _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, m8);
-        let mut worst = tmp[0];
-        for &v in &tmp[1..] {
+        let mut worst = i32::MAX;
+        let sq = signed_qty as i64;
+        for i in 0..16 {
+            let v = (current.scenarios[i] as i64)
+                .saturating_add((contract.scenarios[i] as i64).saturating_mul(sq))
+                .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            out.scenarios[i] = v;
             if v < worst {
                 worst = v;
             }
@@ -223,8 +238,11 @@ pub fn eval_span_projected_min_simd(
     {
         let mut out = SpanRiskArray { scenarios: [0; 16] };
         let mut worst = i32::MAX;
+        let sq = signed_qty as i64;
         for i in 0..16 {
-            let v = current.scenarios[i].saturating_add(contract.scenarios[i].saturating_mul(signed_qty));
+            let v = (current.scenarios[i] as i64)
+                .saturating_add((contract.scenarios[i] as i64).saturating_mul(sq))
+                .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
             out.scenarios[i] = v;
             if v < worst {
                 worst = v;
@@ -435,7 +453,7 @@ impl PortfolioGreeksEngine {
         let sq64: i64 = if is_buy { qty as i64 } else { -(qty as i64) };
         let sq32: i32 = sq64.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
 
-        // Check corner = filled + new working side envelope
+        // 1. Sub-account worst-case corner = filled + new working side envelope
         let (side_d, side_g, side_v, side_span) = if is_buy {
             (
                 acc.working_buy_delta_e4.saturating_add(sq64.saturating_mul(contract.delta_e4)),
@@ -469,7 +487,43 @@ impl PortfolioGreeksEngine {
             return Err(PortfolioRiskRejection::AccountSpanMarginExceeded);
         }
 
-        // Commit into working directional envelope
+        // 2. Cross-account House Margin Group working-order convex-hull check
+        let house_id = acc.house_group_id as usize;
+        let house_update = if let Some(grp) = self.house_groups.get(house_id) {
+            let (h_side_d, h_side_g, h_side_v, h_side_span) = if is_buy {
+                (
+                    grp.working_buy_delta_e4.saturating_add(sq64.saturating_mul(contract.delta_e4)),
+                    grp.working_buy_gamma_e4.saturating_add(sq64.saturating_mul(contract.gamma_e4)),
+                    grp.working_buy_vega_e4.saturating_add(sq64.saturating_mul(contract.vega_e4)),
+                    eval_span_projected_min_simd(&grp.working_buy_span, &contract.span, sq32).0,
+                )
+            } else {
+                (
+                    grp.working_sell_delta_e4.saturating_add(sq64.saturating_mul(contract.delta_e4)),
+                    grp.working_sell_gamma_e4.saturating_add(sq64.saturating_mul(contract.gamma_e4)),
+                    grp.working_sell_vega_e4.saturating_add(sq64.saturating_mul(contract.vega_e4)),
+                    eval_span_projected_min_simd(&grp.working_sell_span, &contract.span, sq32).0,
+                )
+            };
+            if grp.net_delta_e4.saturating_add(h_side_d).abs() > grp.limits.max_abs_delta_e4 {
+                return Err(PortfolioRiskRejection::HouseDeltaLimitExceeded);
+            }
+            if grp.net_gamma_e4.saturating_add(h_side_g).abs() > grp.limits.max_abs_gamma_e4 {
+                return Err(PortfolioRiskRejection::HouseGammaLimitExceeded);
+            }
+            if grp.net_vega_e4.saturating_add(h_side_v).abs() > grp.limits.max_abs_vega_e4 {
+                return Err(PortfolioRiskRejection::HouseVegaLimitExceeded);
+            }
+            let (_h_proj, h_worst_pnl) = add_span_and_min_simd(&grp.portfolio_span, &h_side_span);
+            if h_worst_pnl < -grp.limits.max_span_loss {
+                return Err(PortfolioRiskRejection::HouseSpanMarginExceeded);
+            }
+            Some((house_id, h_side_d, h_side_g, h_side_v, h_side_span))
+        } else {
+            None
+        };
+
+        // 3. Atomic commit into sub-account AND house group working directional envelopes
         let acc_mut = &mut self.accounts[account_slot];
         if is_buy {
             acc_mut.working_buy_delta_e4 = side_d;
@@ -482,10 +536,25 @@ impl PortfolioGreeksEngine {
             acc_mut.working_sell_vega_e4 = side_v;
             acc_mut.working_sell_span = side_span;
         }
+        if let Some((hid, hd, hg, hv, hs)) = house_update {
+            let grp_mut = &mut self.house_groups[hid];
+            if is_buy {
+                grp_mut.working_buy_delta_e4 = hd;
+                grp_mut.working_buy_gamma_e4 = hg;
+                grp_mut.working_buy_vega_e4 = hv;
+                grp_mut.working_buy_span = hs;
+            } else {
+                grp_mut.working_sell_delta_e4 = hd;
+                grp_mut.working_sell_gamma_e4 = hg;
+                grp_mut.working_sell_vega_e4 = hv;
+                grp_mut.working_sell_span = hs;
+            }
+        }
         Ok(())
     }
 
-    /// Move `fill_qty` from working directional envelope into permanent filled portfolio state.
+    /// Move `fill_qty` from working directional envelope into permanent filled portfolio state
+    /// (for BOTH the sub-account and its parent House Margin Group).
     #[inline]
     pub fn on_working_order_fill(
         &mut self,
@@ -502,29 +571,38 @@ impl PortfolioGreeksEngine {
         };
         let sq64: i64 = if is_buy { fill_qty as i64 } else { -(fill_qty as i64) };
         let sq32: i32 = sq64.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let d_delta = sq64.saturating_mul(contract.delta_e4);
+        let d_gamma = sq64.saturating_mul(contract.gamma_e4);
+        let d_vega = sq64.saturating_mul(contract.vega_e4);
+        let d_theta = sq64.saturating_mul(contract.theta_e4);
 
-        // Add to filled state
-        acc.net_delta_e4 = acc.net_delta_e4.saturating_add(sq64.saturating_mul(contract.delta_e4));
-        acc.net_gamma_e4 = acc.net_gamma_e4.saturating_add(sq64.saturating_mul(contract.gamma_e4));
-        acc.net_vega_e4 = acc.net_vega_e4.saturating_add(sq64.saturating_mul(contract.vega_e4));
-        acc.net_theta_e4 = acc.net_theta_e4.saturating_add(sq64.saturating_mul(contract.theta_e4));
-        acc.portfolio_span = eval_span_projected_min_simd(&acc.portfolio_span, &contract.span, sq32).0;
+        let apply_fill = |st: &mut PortfolioGreekState| {
+            st.net_delta_e4 = st.net_delta_e4.saturating_add(d_delta);
+            st.net_gamma_e4 = st.net_gamma_e4.saturating_add(d_gamma);
+            st.net_vega_e4 = st.net_vega_e4.saturating_add(d_vega);
+            st.net_theta_e4 = st.net_theta_e4.saturating_add(d_theta);
+            st.portfolio_span = eval_span_projected_min_simd(&st.portfolio_span, &contract.span, sq32).0;
+            if is_buy {
+                st.working_buy_delta_e4 = st.working_buy_delta_e4.saturating_sub(d_delta);
+                st.working_buy_gamma_e4 = st.working_buy_gamma_e4.saturating_sub(d_gamma);
+                st.working_buy_vega_e4 = st.working_buy_vega_e4.saturating_sub(d_vega);
+                st.working_buy_span = eval_span_projected_min_simd(&st.working_buy_span, &contract.span, -sq32).0;
+            } else {
+                st.working_sell_delta_e4 = st.working_sell_delta_e4.saturating_sub(d_delta);
+                st.working_sell_gamma_e4 = st.working_sell_gamma_e4.saturating_sub(d_gamma);
+                st.working_sell_vega_e4 = st.working_sell_vega_e4.saturating_sub(d_vega);
+                st.working_sell_span = eval_span_projected_min_simd(&st.working_sell_span, &contract.span, -sq32).0;
+            }
+        };
 
-        // Remove from working side envelope
-        if is_buy {
-            acc.working_buy_delta_e4 = acc.working_buy_delta_e4.saturating_sub(sq64.saturating_mul(contract.delta_e4));
-            acc.working_buy_gamma_e4 = acc.working_buy_gamma_e4.saturating_sub(sq64.saturating_mul(contract.gamma_e4));
-            acc.working_buy_vega_e4 = acc.working_buy_vega_e4.saturating_sub(sq64.saturating_mul(contract.vega_e4));
-            acc.working_buy_span = eval_span_projected_min_simd(&acc.working_buy_span, &contract.span, -sq32).0;
-        } else {
-            acc.working_sell_delta_e4 = acc.working_sell_delta_e4.saturating_sub(sq64.saturating_mul(contract.delta_e4));
-            acc.working_sell_gamma_e4 = acc.working_sell_gamma_e4.saturating_sub(sq64.saturating_mul(contract.gamma_e4));
-            acc.working_sell_vega_e4 = acc.working_sell_vega_e4.saturating_sub(sq64.saturating_mul(contract.vega_e4));
-            acc.working_sell_span = eval_span_projected_min_simd(&acc.working_sell_span, &contract.span, -sq32).0;
+        let hid = acc.house_group_id as usize;
+        apply_fill(acc);
+        if let Some(grp) = self.house_groups.get_mut(hid) {
+            apply_fill(grp);
         }
     }
 
-    /// Release `cancel_qty` from the working directional envelope (guaranteed never to breach filled limits!).
+    /// Release `cancel_qty` from the working directional envelope (sub-account + parent House Margin Group).
     #[inline]
     pub fn on_working_order_cancel(
         &mut self,
@@ -541,16 +619,28 @@ impl PortfolioGreeksEngine {
         };
         let sq64: i64 = if is_buy { cancel_qty as i64 } else { -(cancel_qty as i64) };
         let sq32: i32 = sq64.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-        if is_buy {
-            acc.working_buy_delta_e4 = acc.working_buy_delta_e4.saturating_sub(sq64.saturating_mul(contract.delta_e4));
-            acc.working_buy_gamma_e4 = acc.working_buy_gamma_e4.saturating_sub(sq64.saturating_mul(contract.gamma_e4));
-            acc.working_buy_vega_e4 = acc.working_buy_vega_e4.saturating_sub(sq64.saturating_mul(contract.vega_e4));
-            acc.working_buy_span = eval_span_projected_min_simd(&acc.working_buy_span, &contract.span, -sq32).0;
-        } else {
-            acc.working_sell_delta_e4 = acc.working_sell_delta_e4.saturating_sub(sq64.saturating_mul(contract.delta_e4));
-            acc.working_sell_gamma_e4 = acc.working_sell_gamma_e4.saturating_sub(sq64.saturating_mul(contract.gamma_e4));
-            acc.working_sell_vega_e4 = acc.working_sell_vega_e4.saturating_sub(sq64.saturating_mul(contract.vega_e4));
-            acc.working_sell_span = eval_span_projected_min_simd(&acc.working_sell_span, &contract.span, -sq32).0;
+        let d_delta = sq64.saturating_mul(contract.delta_e4);
+        let d_gamma = sq64.saturating_mul(contract.gamma_e4);
+        let d_vega = sq64.saturating_mul(contract.vega_e4);
+
+        let apply_cancel = |st: &mut PortfolioGreekState| {
+            if is_buy {
+                st.working_buy_delta_e4 = st.working_buy_delta_e4.saturating_sub(d_delta);
+                st.working_buy_gamma_e4 = st.working_buy_gamma_e4.saturating_sub(d_gamma);
+                st.working_buy_vega_e4 = st.working_buy_vega_e4.saturating_sub(d_vega);
+                st.working_buy_span = eval_span_projected_min_simd(&st.working_buy_span, &contract.span, -sq32).0;
+            } else {
+                st.working_sell_delta_e4 = st.working_sell_delta_e4.saturating_sub(d_delta);
+                st.working_sell_gamma_e4 = st.working_sell_gamma_e4.saturating_sub(d_gamma);
+                st.working_sell_vega_e4 = st.working_sell_vega_e4.saturating_sub(d_vega);
+                st.working_sell_span = eval_span_projected_min_simd(&st.working_sell_span, &contract.span, -sq32).0;
+            }
+        };
+
+        let hid = acc.house_group_id as usize;
+        apply_cancel(acc);
+        if let Some(grp) = self.house_groups.get_mut(hid) {
+            apply_cancel(grp);
         }
     }
 }

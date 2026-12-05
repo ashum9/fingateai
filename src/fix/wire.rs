@@ -124,6 +124,8 @@ pub struct FastFixOrderFields<'a> {
     pub side: u8,
     pub order_qty: u64,
     pub price_whole: u64,
+    /// Fixed-point `1e-4` tick price (e.g. `"58250.75"` -> `582_507_500`, `0` allocs).
+    pub price_e4: u64,
     pub body_length: usize,
     pub checksum: u8,
 }
@@ -228,7 +230,11 @@ impl<'a> FixWireView<'a> {
         if c0 > 9 || c1 > 9 || c2 > 9 {
             return Err(WireFramingError::InvalidCheckSumFormat);
         }
-        let declared_cs = c0.wrapping_mul(100).wrapping_add(c1.wrapping_mul(10)).wrapping_add(c2);
+        let declared_cs_u16 = (c0 as u16) * 100 + (c1 as u16) * 10 + (c2 as u16);
+        if declared_cs_u16 > 255 {
+            return Err(WireFramingError::InvalidCheckSumFormat);
+        }
+        let declared_cs = declared_cs_u16 as u8;
 
         // 4. Gap 3 (E3): Single-Pass Fused SIMD Checksum + Delimiter/Equals Bitmask Indexing
         //    Computes modulo-256 CheckSum AND extracts '=' & SOH bitmasks in ONE L1 cache pass
@@ -471,13 +477,14 @@ impl<'a> FixWireView<'a> {
                 account: v.get_raw(1).unwrap_or(&[]),
                 side: v.get_raw(54).and_then(|s| s.first().copied()).unwrap_or(0),
                 order_qty: v.get_u64(38).unwrap_or(0),
-                price_whole: v.get_u64(44).unwrap_or(0),
+                price_whole: v.get_raw(44).map(parse_u64_swar_integer_part).unwrap_or(0),
+                price_e4: v.get_fixed_e4(44).unwrap_or(0),
                 body_length: v.body_length,
                 checksum: v.checksum,
             });
         }
 
-        if raw[0] != b'8' || raw[1] != b'=' {
+        if &raw[0..6] != b"8=FIX." {
             return Err(WireFramingError::MissingBeginString);
         }
         let (delim, first_delim) = if unsafe { *raw.get_unchecked(9) } == SOH
@@ -528,7 +535,9 @@ impl<'a> FixWireView<'a> {
         let second_delim = cursor_9;
 
         let trailer_start = len - 7;
-        if trailer_start <= second_delim
+        if raw[len - 1] != delim
+            || trailer_start <= second_delim
+            || raw[trailer_start - 1] != delim
             || raw[trailer_start] != b'1'
             || raw[trailer_start + 1] != b'0'
             || raw[trailer_start + 2] != b'='
@@ -549,7 +558,11 @@ impl<'a> FixWireView<'a> {
         if c0 > 9 || c1 > 9 || c2 > 9 {
             return Err(WireFramingError::InvalidCheckSumFormat);
         }
-        let declared_cs = c0.wrapping_mul(100).wrapping_add(c1.wrapping_mul(10)).wrapping_add(c2);
+        let declared_cs_u16 = (c0 as u16) * 100 + (c1 as u16) * 10 + (c2 as u16);
+        if declared_cs_u16 > 255 {
+            return Err(WireFramingError::InvalidCheckSumFormat);
+        }
+        let declared_cs = declared_cs_u16 as u8;
 
         let base = raw.as_ptr();
         let mut eq_words = [MaybeUninit::<u64>::uninit(); 8];
@@ -574,6 +587,7 @@ impl<'a> FixWireView<'a> {
         let mut side: u8 = 0;
         let mut order_qty: u64 = 0;
         let mut price_whole: u64 = 0;
+        let mut price_e4: u64 = 0;
 
         let num_words = (trailer_start + 63) >> 6;
         let mut cursor = second_delim + 1;
@@ -629,7 +643,10 @@ impl<'a> FixWireView<'a> {
                 1 => account = val,
                 54 => side = val.first().copied().unwrap_or(0),
                 38 => order_qty = parse_u64_swar(val).unwrap_or(0),
-                44 => price_whole = parse_u64_swar_integer_part(val),
+                44 => {
+                    price_whole = parse_u64_swar_integer_part(val);
+                    price_e4 = parse_fixed_e4_swar(val).unwrap_or(0);
+                }
                 _ => {}
             }
 
@@ -656,6 +673,7 @@ impl<'a> FixWireView<'a> {
             side,
             order_qty,
             price_whole,
+            price_e4,
             body_length: declared_body_len,
             checksum: declared_cs,
         })
@@ -741,6 +759,12 @@ impl<'a> FixWireView<'a> {
             }
         }
         None
+    }
+
+    /// Look up a decimal FIX tag value (`44=Price`, `31=LastPx`, etc.) scaled to `1e-4` fixed-point ticks (`0 B` alloc).
+    #[inline]
+    pub fn get_fixed_e4(&self, tag: u32) -> Option<u64> {
+        self.get_raw(tag).and_then(parse_fixed_e4_swar)
     }
 
     /// Look up a boolean FIX flag (`'Y'` -> `Some(true)`, `'N'` -> `Some(false)`).
@@ -1135,6 +1159,58 @@ fn parse_u64_swar8_unchecked_ptr(ptr: *const u8) -> Option<u64> {
     Some((v & 0xFFFF_FFFF).wrapping_mul(10_000).wrapping_add(v >> 32))
 }
 
+/// Parse a decimal FIX ASCII price (e.g. `"58250.75"` -> `582_507_500`, `"185"` -> `1_850_000`)
+/// into `1e-4` fixed-point integer ticks with zero heap allocations and zero float drift.
+#[inline(always)]
+pub fn parse_fixed_e4_swar(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut dot_pos = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'.' {
+            if dot_pos.is_some() {
+                return None;
+            }
+            dot_pos = Some(i);
+        }
+    }
+    match dot_pos {
+        None => {
+            let whole = parse_u64_swar(bytes)?;
+            whole.checked_mul(10_000)
+        }
+        Some(pos) => {
+            let whole = if pos == 0 {
+                0u64
+            } else {
+                parse_u64_swar(&bytes[..pos])?
+            };
+            let frac_bytes = &bytes[pos + 1..];
+            if frac_bytes.is_empty() && pos == 0 {
+                return None;
+            }
+            let mut frac = 0u64;
+            let mut digits = 0u32;
+            for &b in frac_bytes {
+                let d = b.wrapping_sub(b'0');
+                if d > 9 {
+                    return None;
+                }
+                if digits < 4 {
+                    frac = frac * 10 + (d as u64);
+                    digits += 1;
+                }
+            }
+            while digits < 4 {
+                frac *= 10;
+                digits += 1;
+            }
+            whole.checked_mul(10_000)?.checked_add(frac)
+        }
+    }
+}
+
 /// Parse whole integer portion of a FIX decimal price (e.g. `"58250.75"` -> `58250`) via SWAR.
 #[inline(always)]
 fn parse_u64_swar_integer_part(bytes: &[u8]) -> u64 {
@@ -1397,6 +1473,7 @@ unsafe fn simd_fused_checksum_and_masks(
     delim_ptr: *mut u64,
 ) -> u8 {
     let mut offset = 0usize;
+    #[allow(unused_mut)]
     let mut word_idx = 0usize;
 
     #[cfg(target_arch = "aarch64")]

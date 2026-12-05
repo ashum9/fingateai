@@ -11,7 +11,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
+use crate::horizon::nano_policy_vm::{compile_policy_dsl, VerifiedPolicyProgram};
+use crate::horizon::threshold_quorum::{ShamirShare, ThresholdQuorumGuard};
 
 /// HTTP response structure for control plane handlers.
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +57,22 @@ impl HttpResponse {
         }
     }
 
+    pub fn forbidden(json: String) -> Self {
+        Self {
+            status_code: 403,
+            content_type: "application/json",
+            body: json,
+        }
+    }
+
+    pub fn bad_request(json: String) -> Self {
+        Self {
+            status_code: 400,
+            content_type: "application/json",
+            body: json,
+        }
+    }
+
     pub fn not_found() -> Self {
         Self {
             status_code: 404,
@@ -65,7 +84,9 @@ impl HttpResponse {
     pub fn to_http1_wire(&self) -> Vec<u8> {
         let status_text = match self.status_code {
             200 => "OK",
+            400 => "Bad Request",
             401 => "Unauthorized",
+            403 => "Forbidden",
             404 => "Not Found",
             503 => "Service Unavailable",
             _ => "Status",
@@ -250,6 +271,12 @@ pub struct ControlPlaneState {
     pub vsr_view_epoch: Arc<AtomicU64>,
     /// Track I8: Live Singularity / Horizon telemetry atomics (`0` locks, `0` allocs on hot path).
     pub active_policy_id: Arc<AtomicU64>,
+    /// Lock-free hot-swapped compiled NanoPolicyVm bytecode published to the live core engine.
+    pub active_policy: Arc<ArcSwap<VerifiedPolicyProgram>>,
+    /// Monotonic counter incremented on every kill-switch trip to wake live teardown hooks.
+    pub kill_switch_trip_seq: Arc<AtomicU64>,
+    /// Optional M-of-N Shamir quorum guard shared with `UnifiedSingularityEngine`.
+    pub quorum_guard: parking_lot_stub::RwLock<Option<Arc<ThresholdQuorumGuard>>>,
     pub hawkes_intensity_e4: Arc<AtomicU64>,
     pub vpin_e4: Arc<AtomicU64>,
     pub entropy_e4: Arc<AtomicU64>,
@@ -291,15 +318,25 @@ mod parking_lot_stub {
 
 impl ControlPlaneState {
     pub fn new(auth_token: &str) -> Self {
+        Self::new_for_runtime(auth_token, true, 1)
+    }
+
+    /// Construct ControlPlaneState with honest runtime initial readiness (`wal_ready`, `initial_venues`).
+    /// Live gateways pass `(false, 0)` so `/readyz` returns `503` until WAL and venue uplink come online.
+    pub fn new_for_runtime(auth_token: &str, initial_wal_ready: bool, initial_venues: u64) -> Self {
+        let default_prog = compile_policy_dsl(1, "").expect("empty DSL always compiles");
         Self {
             auth_token: auth_token.to_string(),
             start_time: Instant::now(),
             kill_switch_active: Arc::new(AtomicBool::new(false)),
-            wal_synced_seq: Arc::new(AtomicU64::new(1)),
-            venue_connections_active: Arc::new(AtomicU64::new(1)),
+            wal_synced_seq: Arc::new(AtomicU64::new(if initial_wal_ready { 1 } else { 0 })),
+            venue_connections_active: Arc::new(AtomicU64::new(initial_venues)),
             drop_copy_drift_shares: Arc::new(AtomicU64::new(0)),
             vsr_view_epoch: Arc::new(AtomicU64::new(1)),
             active_policy_id: Arc::new(AtomicU64::new(1)),
+            active_policy: Arc::new(ArcSwap::from_pointee(default_prog)),
+            kill_switch_trip_seq: Arc::new(AtomicU64::new(0)),
+            quorum_guard: parking_lot_stub::RwLock::new(None),
             hawkes_intensity_e4: Arc::new(AtomicU64::new(10_000)),
             vpin_e4: Arc::new(AtomicU64::new(0)),
             entropy_e4: Arc::new(AtomicU64::new(35_000)),
@@ -311,6 +348,41 @@ impl ControlPlaneState {
             risk_headroom: parking_lot_stub::RwLock::new(None),
             recent_frames: parking_lot_stub::RwLock::new(VecDeque::with_capacity(RECENT_FRAME_CAPACITY)),
         }
+    }
+
+    /// Bind the live engine's `ThresholdQuorumGuard` so 1-of-N trips and M-of-N Shamir disarms act directly on the hot path.
+    pub fn attach_quorum_guard(&self, guard: Arc<ThresholdQuorumGuard>) {
+        *self.quorum_guard.write() = Some(guard);
+    }
+
+    /// Seed the control plane's active policy snapshot (e.g. from startup config DSL).
+    pub fn seed_active_policy(&self, prog: VerifiedPolicyProgram) {
+        let id = prog.policy_id;
+        self.active_policy.store(Arc::new(prog));
+        self.active_policy_id.store(id, Ordering::Release);
+    }
+
+    /// Programmatically trip the kill switch from an internal safety monitor (e.g. Drop-Copy reconciler).
+    pub fn trip_from_internal(&self, reason: &str) {
+        self.kill_switch_active.store(true, Ordering::SeqCst);
+        self.kill_switch_trip_seq.fetch_add(1, Ordering::SeqCst);
+        if let Some(ref g) = *self.quorum_guard.read() {
+            g.trip_emergency_halt_1_of_n();
+        }
+        let now_utc = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let reproducer = ReproducerTraceDump {
+            dump_id: format!("ks-auto-{}", now_utc),
+            timestamp_utc: now_utc,
+            reason: reason.to_string(),
+            kill_switch_active: true,
+            last_wire_frames: self.recent_frames.read().iter().cloned().collect(),
+            active_sessions: self.session_registry.read().values().cloned().collect(),
+            risk_headroom: self.risk_headroom.read().clone(),
+        };
+        *self.last_reproducer.write() = Some(reproducer);
     }
 
     /// Phase D8: Wait-free hot-path latency sample recording (`0` locks, `0` allocs).
@@ -426,6 +498,10 @@ impl ControlPlaneState {
                 }
 
                 self.kill_switch_active.store(true, Ordering::SeqCst);
+                self.kill_switch_trip_seq.fetch_add(1, Ordering::SeqCst);
+                if let Some(ref guard) = *self.quorum_guard.read() {
+                    guard.trip_emergency_halt_1_of_n();
+                }
                 let reason = if body.trim().is_empty() {
                     "Manual admin emergency trip via Control Plane".to_string()
                 } else {
@@ -458,9 +534,90 @@ impl ControlPlaneState {
                 HttpResponse::ok_json(payload.to_string())
             }
 
+            ("POST", "/api/v1/killswitch/disarm") => {
+                if !self.verify_auth(auth_header) {
+                    return HttpResponse::unauthorized(
+                        "Valid admin Bearer token required for M-of-N quorum disarm",
+                    );
+                }
+
+                #[derive(Deserialize)]
+                struct ShareJson {
+                    custodian_id: u64,
+                    y_value: u64,
+                }
+                #[derive(Deserialize)]
+                struct DisarmPayload {
+                    nonce: u64,
+                    shares: Vec<ShareJson>,
+                }
+
+                let req: DisarmPayload = match serde_json::from_str(body) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return HttpResponse::bad_request(
+                            serde_json::json!({
+                                "error": "InvalidDisarmPayload",
+                                "message": e.to_string()
+                            })
+                            .to_string(),
+                        );
+                    }
+                };
+
+                let guard_opt = self.quorum_guard.read().clone();
+                let Some(guard) = guard_opt else {
+                    return HttpResponse::service_unavailable(
+                        r#"{"error": "ThresholdQuorumGuard not attached"}"#.to_string(),
+                    );
+                };
+
+                let shares: Vec<ShamirShare> = req
+                    .shares
+                    .into_iter()
+                    .map(|s| ShamirShare {
+                        custodian_id: s.custodian_id,
+                        y_value: s.y_value,
+                    })
+                    .collect();
+
+                match guard.authorize_disarm_m_of_n(&shares, req.nonce) {
+                    Ok(next_nonce) => {
+                        self.kill_switch_active.store(false, Ordering::SeqCst);
+                        self.drop_copy_drift_shares.store(0, Ordering::Relaxed);
+                        let payload = serde_json::json!({
+                            "action": "QUORUM_KILL_SWITCH_DISARMED",
+                            "status": "NORMAL_OPERATIONS",
+                            "next_nonce": next_nonce,
+                            "timestamp_utc": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+                        });
+                        HttpResponse::ok_json(payload.to_string())
+                    }
+                    Err(err) => HttpResponse::forbidden(
+                        serde_json::json!({
+                            "error": "QuorumDisarmRejected",
+                            "reason": format!("{:?}", err)
+                        })
+                        .to_string(),
+                    ),
+                }
+            }
+
             ("POST", "/api/v1/killswitch/reset") => {
                 if !self.verify_auth(auth_header) {
                     return HttpResponse::unauthorized("Valid admin Bearer token required to reset kill switch");
+                }
+
+                if let Some(ref guard) = *self.quorum_guard.read() {
+                    if guard.kill_switch_active.load(Ordering::SeqCst) {
+                        return HttpResponse::forbidden(
+                            serde_json::json!({
+                                "error": "QuorumDisarmRequired",
+                                "message": "Use POST /api/v1/killswitch/disarm with M-of-N Shamir shares"
+                            })
+                            .to_string(),
+                        );
+                    }
                 }
 
                 self.kill_switch_active.store(false, Ordering::SeqCst);
@@ -510,12 +667,16 @@ impl ControlPlaneState {
                 let next_id = self.active_policy_id.load(Ordering::Relaxed).wrapping_add(1);
                 match crate::horizon::nano_policy_vm::compile_policy_dsl(next_id, body) {
                     Ok(prog) => {
+                        let instr_count = prog.len;
+                        let simd_enabled = prog.simd_prefilter_enabled;
+                        // Publish compiled program BEFORE releasing the new policy_id epoch!
+                        self.active_policy.store(Arc::new(prog));
                         self.active_policy_id.store(next_id, Ordering::Release);
                         let payload = serde_json::json!({
                             "status": "VERIFIED_AND_ACTIVATED",
                             "policy_id": next_id,
-                            "instruction_count": prog.len,
-                            "simd_prefilter_enabled": prog.simd_prefilter_enabled
+                            "instruction_count": instr_count,
+                            "simd_prefilter_enabled": simd_enabled
                         });
                         HttpResponse::ok_json(payload.to_string())
                     }

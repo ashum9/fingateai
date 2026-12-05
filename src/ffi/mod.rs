@@ -6,6 +6,7 @@
 
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
+use std::sync::atomic::Ordering;
 
 use crate::ipc::shm_channel::{FastStampedShmChannel, MappedShmChannel, ShmOrderVerdict};
 use crate::protocol::NormalizedOrderEvent;
@@ -15,9 +16,13 @@ pub struct FinGateShmHandle {
     inner: MappedShmChannel,
 }
 
-/// Track I6/I8: Opaque C handle owning a 128B single-MESI sequence-stamped SHM channel (`FGSHM002`).
+/// Track I6/I8: Opaque C handle owning a 128B single-MESI sequence-stamped SHM channel (`FGSHM002`)
+/// with persistent pod-side cursors initialized via crash-proof slot-stamp recovery.
 pub struct FinGateStampedShmHandle {
     inner: FastStampedShmChannel,
+    req_seq: u64,
+    cached_req_head: u64,
+    resp_seq: u64,
 }
 
 /// Returns packed FinGate ABI version (`0x0001_0800` = v1.8.0 Track D+ compatible).
@@ -137,12 +142,18 @@ pub unsafe extern "C" fn fingate_stamped_shm_create(
         return std::ptr::null_mut();
     };
     match FastStampedShmChannel::create(cstr, pod_slot) {
-        Ok(inner) => Box::into_raw(Box::new(FinGateStampedShmHandle { inner })),
+        Ok(inner) => Box::into_raw(Box::new(FinGateStampedShmHandle {
+            inner,
+            req_seq: 0,
+            cached_req_head: 0,
+            resp_seq: 0,
+        })),
         Err(_) => std::ptr::null_mut(),
     }
 }
 
-/// Track I6/I8: Open an existing 128B sequence-stamped SHM channel (`FGSHM002`).
+/// Track I6/I8: Open an existing 128B sequence-stamped SHM channel (`FGSHM002`),
+/// automatically resuming cursors from the channel's live frontier on reconnect.
 #[no_mangle]
 pub unsafe extern "C" fn fingate_stamped_shm_open(
     path: *const c_char,
@@ -154,16 +165,83 @@ pub unsafe extern "C" fn fingate_stamped_shm_open(
         return std::ptr::null_mut();
     };
     match FastStampedShmChannel::open(cstr) {
-        Ok(inner) => Box::into_raw(Box::new(FinGateStampedShmHandle { inner })),
+        Ok(inner) => {
+            let req_seq = inner.scan_req_frontier();
+            let resp_seq = inner.scan_resp_frontier();
+            let cached_req_head = inner
+                .layout()
+                .req_head
+                .load(Ordering::Acquire)
+                .max(resp_seq);
+            inner
+                .layout()
+                .pod_pid
+                .store(std::process::id(), Ordering::Release);
+            inner.layout().resp_head.store(resp_seq, Ordering::Release);
+            Box::into_raw(Box::new(FinGateStampedShmHandle {
+                inner,
+                req_seq,
+                cached_req_head,
+                resp_seq,
+            }))
+        }
         Err(_) => std::ptr::null_mut(),
     }
 }
 
-/// Track I6/I8: Close and unmap a 128B sequence-stamped SHM handle.
+/// Submit a 64-byte `NormalizedOrderEvent` into a 128B sequence-stamped SHM channel (`FGSHM002`).
+/// Returns `0` on success, `-1` if full or null.
+#[no_mangle]
+pub unsafe extern "C" fn fingate_stamped_shm_submit_order(
+    handle: *mut FinGateStampedShmHandle,
+    order: *const NormalizedOrderEvent,
+) -> c_int {
+    if handle.is_null() || order.is_null() {
+        return -1;
+    }
+    let h = &mut *handle;
+    if h.inner
+        .try_publish_order_cursor(&mut h.req_seq, &mut h.cached_req_head, *order)
+    {
+        0
+    } else {
+        -1
+    }
+}
+
+/// Poll a 64-byte `ShmOrderVerdict` from a 128B sequence-stamped SHM channel (`FGSHM002`).
+/// Returns `1` if a verdict was written, `0` if empty, `-1` if null.
+#[no_mangle]
+pub unsafe extern "C" fn fingate_stamped_shm_poll_verdict(
+    handle: *mut FinGateStampedShmHandle,
+    out_verdict: *mut ShmOrderVerdict,
+) -> c_int {
+    if handle.is_null() || out_verdict.is_null() {
+        return -1;
+    }
+    let h = &mut *handle;
+    match h.inner.try_poll_verdict_cursor(&mut h.resp_seq) {
+        Some(v) => {
+            *out_verdict = v;
+            1
+        }
+        None => 0,
+    }
+}
+
+/// Track I6/I8: Flush watermarks, close and unmap a 128B sequence-stamped SHM handle.
 #[no_mangle]
 pub unsafe extern "C" fn fingate_stamped_shm_close(handle: *mut FinGateStampedShmHandle) {
     if !handle.is_null() {
-        let _ = &(*handle).inner;
-        drop(Box::from_raw(handle));
+        let h = Box::from_raw(handle);
+        h.inner
+            .layout()
+            .req_tail_watermark
+            .store(h.req_seq, Ordering::Release);
+        h.inner
+            .layout()
+            .resp_head
+            .store(h.resp_seq, Ordering::Release);
+        drop(h);
     }
 }

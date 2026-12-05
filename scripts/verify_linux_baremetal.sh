@@ -15,12 +15,13 @@ echo "[1/6] Checking C11 & C++17 strict headers (-Werror)..."
 cc -std=c11 -Wall -Wextra -Werror -fsyntax-only include/fingate.h
 c++ -std=c++17 -Wall -Wextra -Werror -x c++ -fsyntax-only include/fingate.h
 
-echo "[2/6] Verifying Python SHM SDK..."
+echo "[2/6] Building C-ABI shared library & verifying Python SHM SDK (native atomics)..."
+cargo build --release --lib
 python3 sdk/python/fingate_shm.py --self-test
 
 echo "[3/6] Compiling Linux XDP Layer-5 eBPF program (if clang bpf target available)..."
 if command -v clang >/dev/null 2>&1 && [[ "$(uname -s)" == "Linux" ]]; then
-  clang -O2 -g -target bpf -c crates/fingate-xdp-ebpf/c_ref/fingate_xdp_kern.c -o /tmp/fingate_xdp_kern.o
+  clang -O2 -g -target bpf -I/usr/include/$(uname -m)-linux-gnu -c crates/fingate-xdp-ebpf/c_ref/fingate_xdp_kern.c -o /tmp/fingate_xdp_kern.o
   ls -lh /tmp/fingate_xdp_kern.o
 else
   echo "  -> Skipped BPF compile (requires Linux kernel headers + clang)"

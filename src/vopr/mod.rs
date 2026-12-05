@@ -173,6 +173,7 @@ impl VoprSimulator {
                         .check_and_reserve_working_order(0, 1, is_buy, qty)
                         .is_ok();
                     if !greeks_ok {
+                        risk.rollback_order_slot(acc_slot, 1, cl_hash, price, qty);
                         report.orders_rejected += 1;
                     } else if let Some(primary_id) = cluster.active_primary_id() {
                         let mut payload = [0u8; 24];
@@ -189,17 +190,20 @@ impl VoprSimulator {
                                     active_cl_ids.push((cl_hash, is_buy, qty));
                                 } else {
                                     greeks.on_working_order_cancel(0, 1, is_buy, qty);
+                                    risk.rollback_order_slot(acc_slot, 1, cl_hash, price, qty);
                                     report.orders_rejected += 1;
                                 }
                             }
                             Err(_) => {
                                 // Quorum unavailable: rollback working reservation cleanly
                                 greeks.on_working_order_cancel(0, 1, is_buy, qty);
+                                risk.rollback_order_slot(acc_slot, 1, cl_hash, price, qty);
                                 report.orders_rejected += 1;
                             }
                         }
                     } else {
                         greeks.on_working_order_cancel(0, 1, is_buy, qty);
+                        risk.rollback_order_slot(acc_slot, 1, cl_hash, price, qty);
                         report.orders_rejected += 1;
                     }
                 }
@@ -275,6 +279,8 @@ impl VoprSimulator {
                                         );
                                     }
                                     if tr.state == OrderState::Filled {
+                                        let term_id = active_cl_ids[pick].0;
+                                        let _ = fsm.reclaim_terminal(term_id);
                                         active_cl_ids.swap_remove(pick);
                                     }
                                 }
@@ -301,6 +307,7 @@ impl VoprSimulator {
                                             (-ctr.exposure_delta) as u64,
                                         );
                                     }
+                                    let _ = fsm.reclaim_terminal(cl_id);
                                     active_cl_ids.swap_remove(pick);
                                 }
                             }
@@ -310,11 +317,13 @@ impl VoprSimulator {
                                 report.fills_applied += 1;
                                 greeks.on_working_order_fill(0, 1, is_buy, fill_qty);
                                 if tr.state == OrderState::Filled {
+                                    let _ = fsm.reclaim_terminal(cl_id);
                                     active_cl_ids.swap_remove(pick);
                                 }
                             }
                         }
                     } else {
+                        let _ = fsm.reclaim_terminal(cl_id);
                         active_cl_ids.swap_remove(pick);
                     }
                 }

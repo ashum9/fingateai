@@ -6,7 +6,7 @@
 //! 2. Binance Spot Twin: Unclean drop 2*HeartBtInt lockout, SBE encoding/decoding, and 10-OPS rate limiting.
 //! 3. Coinbase Twin: FIX 5.0 SP2 (`FIXT.1.1`), Drop-Copy stream replication, and Cancel-on-Disconnect (COD).
 //! 4. CME iLink 3 Twin: SBE framing, Negotiate/Establish two-phase state machine, and Retransmission.
-//! 5. NSE India Twin: SEBI Circular 2026 AlgoID tag enforcement, 10-OPS circuit breaker, and Kill Switch.
+//! 5. NSE India Twin: SEBI Circular 2025/0000013 (Feb 4, 2025) AlgoID tag enforcement, 10-OPS circuit breaker, and Kill Switch.
 //! 6. PCAP Generator: Wireshark-compatible Ethernet/IPv4/TCP frame synthesis.
 
 use anyhow::Result;
@@ -219,9 +219,9 @@ fn main() -> Result<()> {
     println!("      [PASS] CME Phase 2 Establish (503) -> EstablishmentAck (504) OK ({} bytes)", est_resp.len());
 
     // -------------------------------------------------------------------------
-    // 5. Week 3: NSE / BSE India SEBI Circular 2026 Conformance Twin
+    // 5. Week 3: NSE / BSE India SEBI Circular 2025/0000013 (Feb 4, 2025) Conformance Twin
     // -------------------------------------------------------------------------
-    println!("\n[5/6] Week 3 — NSE India SEBI 2026 Twin (AlgoID Enforcement, 10-OPS, Kill Switch):");
+    println!("\n[5/6] Week 3 — NSE India SEBI Circular 2025/0000013 Twin (AlgoID Enforcement, 10-OPS, Kill Switch):");
     let mut nse = NseIndiaTwin::new(NseTwinConfig::default());
     assert!(nse.connect_ip("10.20.1.10"));
     assert!(!nse.connect_ip("192.168.1.99")); // Rogue IP rejected
@@ -237,7 +237,7 @@ fn main() -> Result<()> {
         .push_str(11, "NO-ALGO-1");
     let _rej = nse.handle_inbound(&bad_ord.finish_soh_bytes(false, false), 1000);
     assert_eq!(nse.sebi_algo_id_rejects, 1);
-    println!("      [PASS] SEBI Circular 2025/132: Order lacking Tag 1001 rejected immediately");
+    println!("      [PASS] SEBI Circular SEBI/HO/MIRSD/MIRSD-PoD/P/CIR/2025/0000013 (Feb 4, 2025): Order lacking Tag 1001 rejected immediately");
 
     // Order with Valid AlgoID Tag 1001 -> Accepted
     let mut good_ord = FixFrameBuilder::new();

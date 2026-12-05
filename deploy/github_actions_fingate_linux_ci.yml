@@ -25,15 +25,16 @@ jobs:
       - name: Run full Rust test suite (including 0-byte Global Allocator & VOPR gates)
         run: cargo test --offline || cargo test
 
-      - name: Verify C11 & C++17 Polyglot ABI Headers (-Werror)
+      - name: Verify C11 & C++17 Polyglot ABI Headers (-Werror) & Native C-ABI Python SHM
         run: |
           cc -std=c11 -Wall -Wextra -Werror -fsyntax-only include/fingate.h
           c++ -std=c++17 -Wall -Wextra -Werror -x c++ -fsyntax-only include/fingate.h
+          cargo build --release --lib
           python3 sdk/python/fingate_shm.py --self-test
 
       - name: Compile real Linux XDP Layer-5 eBPF program to BPF ELF bytecode
         run: |
-          clang -O2 -g -target bpf -c crates/fingate-xdp-ebpf/c_ref/fingate_xdp_kern.c \
+          clang -O2 -g -target bpf -I/usr/include/$(uname -m)-linux-gnu -c crates/fingate-xdp-ebpf/c_ref/fingate_xdp_kern.c \
             -o target/fingate_xdp_kern.o
           ls -lh target/fingate_xdp_kern.o
 

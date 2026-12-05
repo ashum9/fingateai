@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::Path;
-use traffic_gateway::fix::wire::FixFrameBuilder;
+use traffic_gateway::fix::wire::{FixFrameBuilder, FixWireView};
 use traffic_gateway::venue::binance::{BinanceSpotTwin, BinanceTwinConfig};
 use traffic_gateway::venue::cme::{
     CmeIlinkTwin, TEMPLATE_ESTABLISH, TEMPLATE_NEGOTIATE, TEMPLATE_RETRANSMIT_REQUEST,
@@ -253,6 +253,85 @@ fn test_month2_nse_twin_sebi_mandate_and_kill_switch() {
     let cxls = nse.handle_inbound(&b_kill.finish_soh_bytes(false, false), 1100);
     assert_eq!(cxls.len(), 1);
     assert_eq!(nse.kill_switch_cancels, 1);
+}
+
+#[test]
+fn test_month2_nse_twin_sebi_10_ops_and_rogue_ip_reject() {
+    let mut nse = NseIndiaTwin::new(NseTwinConfig::default());
+
+    // 1. Static IP whitelist: rogue IP must be rejected, primary/secondary accepted
+    assert!(!nse.connect_ip("192.168.1.99"));
+    assert!(nse.active_ip.is_none());
+    assert!(nse.connect_ip("10.20.1.10"));
+    assert_eq!(nse.active_ip.as_deref(), Some("10.20.1.10"));
+    assert!(nse.connect_ip("10.20.1.11"));
+    assert_eq!(nse.active_ip.as_deref(), Some("10.20.1.11"));
+    assert!(!nse.connect_ip("203.0.113.77"));
+    assert!(nse.active_ip.is_none());
+    assert!(nse.connect_ip("10.20.1.10"));
+
+    // 2. Submit 10 orders within a 1,000ms window for AlgoID -> all 10 must be accepted
+    let base_ms = 10_000u64;
+    for i in 1..=10u64 {
+        let ts_ms = base_ms + (i - 1) * 50; // 10,000 ..= 10,450 ms (<= 1,000ms span)
+        let mut ord = FixFrameBuilder::new();
+        ord.push_str(35, "D")
+            .push_u64(34, i)
+            .push_str(49, "FINGATE_BROKER")
+            .push_str(56, "NSE_FO")
+            .push_u64(52, ts_ms)
+            .push_str(11, &format!("NSE-10OPS-{}", i))
+            .push_u64(38, 75)
+            .push_str(SEBI_ALGO_TAG, "ALGO-NIFTY-ARB-01");
+        let replies = nse.handle_inbound(&ord.finish_soh_bytes(false, false), ts_ms);
+        assert_eq!(replies.len(), 1);
+        let view = FixWireView::parse_and_validate(&replies[0]).unwrap();
+        assert_eq!(view.msg_type(), Some("8"));
+        assert_eq!(view.get_str(39), Some("0"), "order {} should be accepted", i);
+    }
+    assert_eq!(nse.sebi_rate_limit_trips, 0);
+
+    // 3. 11th order within the same 1,000ms window -> must reject with SEBI 10 OPS breach
+    let mut ord11 = FixFrameBuilder::new();
+    ord11
+        .push_str(35, "D")
+        .push_u64(34, 11)
+        .push_str(49, "FINGATE_BROKER")
+        .push_str(56, "NSE_FO")
+        .push_u64(52, base_ms + 500)
+        .push_str(11, "NSE-10OPS-11")
+        .push_u64(38, 75)
+        .push_str(SEBI_ALGO_TAG, "ALGO-NIFTY-ARB-01");
+    let rej11 = nse.handle_inbound(&ord11.finish_soh_bytes(false, false), base_ms + 500);
+    assert_eq!(rej11.len(), 1);
+    let view11 = FixWireView::parse_and_validate(&rej11[0]).unwrap();
+    assert_eq!(view11.msg_type(), Some("8"));
+    assert_eq!(view11.get_str(39), Some("8"));
+    assert_eq!(view11.get_str(150), Some("8"));
+    let text = view11.get_str(58).expect("reject reason Tag 58 missing");
+    assert!(
+        text.contains("SEBI: 10 OPS Rate Limit Breached"),
+        "unexpected Tag 58 text: {}",
+        text
+    );
+    assert_eq!(nse.sebi_rate_limit_trips, 1);
+
+    // 4. Once oldest timestamp rolls past 1,000ms sliding window, next order succeeds
+    let mut ord12 = FixFrameBuilder::new();
+    ord12
+        .push_str(35, "D")
+        .push_u64(34, 12)
+        .push_str(49, "FINGATE_BROKER")
+        .push_str(56, "NSE_FO")
+        .push_u64(52, base_ms + 1_001)
+        .push_str(11, "NSE-10OPS-12")
+        .push_u64(38, 75)
+        .push_str(SEBI_ALGO_TAG, "ALGO-NIFTY-ARB-01");
+    let ack12 = nse.handle_inbound(&ord12.finish_soh_bytes(false, false), base_ms + 1_001);
+    assert_eq!(ack12.len(), 1);
+    let view12 = FixWireView::parse_and_validate(&ack12[0]).unwrap();
+    assert_eq!(view12.get_str(39), Some("0"));
+    assert_eq!(nse.sebi_rate_limit_trips, 1);
 }
 
 #[test]

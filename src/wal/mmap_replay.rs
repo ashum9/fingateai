@@ -288,12 +288,22 @@ impl MmapWalReplayer {
             offset = payload_end;
         }
 
+        let trailing_bytes = total_len - offset;
+        let trailing_corrupt_bytes = if trailing_bytes > 0
+            && trailing_bytes <= SECTOR_ALIGN
+            && data[offset..total_len].iter().all(|&b| b == 0)
+        {
+            0
+        } else {
+            trailing_bytes as u64
+        };
+
         WalReplaySummary {
             records_verified,
             bytes_scanned: offset as u64,
             first_seq,
             last_seq,
-            trailing_corrupt_bytes: (total_len - offset) as u64,
+            trailing_corrupt_bytes,
             final_hash: prev_hash,
         }
     }

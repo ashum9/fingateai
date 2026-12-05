@@ -14,6 +14,63 @@ use crate::metrics::Metrics;
 use control::ControlPlaneState;
 
 const DASHBOARD_HTML: &str = include_str!("../dashboard.html");
+const MAX_ADMIN_REQUEST_BYTES: usize = 64 * 1024;
+
+/// Read a complete HTTP/1.1 request (headers + `Content-Length` body) with strict size & timeout bounds.
+async fn read_full_http_request(stream: &mut tokio::net::TcpStream) -> Option<(String, String)> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 2048];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: usize = 0;
+
+    let read_fut = async {
+        loop {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            if buf.len() + n > MAX_ADMIN_REQUEST_BYTES {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos);
+                    let head_str = String::from_utf8_lossy(&buf[..pos]);
+                    for line in head_str.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if pos + 4 + content_length > MAX_ADMIN_REQUEST_BYTES {
+                        return None;
+                    }
+                }
+            }
+
+            if let Some(pos) = header_end {
+                if buf.len() >= pos + 4 + content_length {
+                    break;
+                }
+            }
+        }
+
+        let pos = header_end?;
+        let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+        let body_start = pos + 4;
+        let body_end = (body_start + content_length).min(buf.len());
+        let body = String::from_utf8_lossy(&buf[body_start..body_end]).into_owned();
+        Some((head, body))
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), read_fut)
+        .await
+        .ok()
+        .flatten()
+}
 
 /// Lightweight admin HTTP server — serves the dashboard and JSON stats.
 /// Completely isolated from the data path.
@@ -50,27 +107,23 @@ pub fn start_admin_server(
                             let listener_addrs = listener_addrs.clone();
                             let control_plane = control_plane.clone();
                             tokio::spawn(async move {
-                                let mut buf = [0u8; 4096];
-                                let n = match stream.read(&mut buf).await {
-                                    Ok(n) if n > 0 => n,
-                                    _ => return,
+                                let Some((head, req_body)) = read_full_http_request(&mut stream).await else {
+                                    return;
                                 };
-                                let request = String::from_utf8_lossy(&buf[..n]);
-                                let first_line = request.lines().next().unwrap_or("");
+                                let first_line = head.lines().next().unwrap_or("");
 
                                 // Control-plane routes (health probes, sessions, risk, kill switch).
                                 let mut parts = first_line.split_whitespace();
                                 let method = parts.next().unwrap_or("");
                                 let path = parts.next().unwrap_or("");
                                 if path == "/healthz" || path == "/readyz" || path.starts_with("/api/v1/") {
-                                    let (head, req_body) = request.split_once("\r\n\r\n").unwrap_or((&request, ""));
                                     let headers: HashMap<String, String> = head
                                         .lines()
                                         .skip(1)
                                         .filter_map(|l| l.split_once(':'))
                                         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
                                         .collect();
-                                    let resp = control_plane.handle_request(method, path, &headers, req_body);
+                                    let resp = control_plane.handle_request(method, path, &headers, &req_body);
                                     let _ = stream.write_all(&resp.to_http1_wire()).await;
                                     return;
                                 }

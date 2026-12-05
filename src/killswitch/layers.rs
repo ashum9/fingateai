@@ -225,6 +225,20 @@ impl KillSwitchEngine {
         }
     }
 
+    /// Construct a production kill-switch engine without opening a dummy loopback socket.
+    pub fn new_for_live() -> Self {
+        Self {
+            is_kill_switched: AtomicBool::new(false),
+            layer5_ebpf_dropped: AtomicBool::new(false),
+            layer6_watchdog_tripped: AtomicBool::new(false),
+            last_heartbeat_pulse_ns: AtomicU64::new(0),
+            activation_count: AtomicU64::new(0),
+            kernel_hook: Box::new(DefaultKernelDropHook),
+            watchdog_hook: Box::new(DefaultHardwareWatchdogHook),
+            active_socket: None,
+        }
+    }
+
     /// Construct an engine wired with custom Linux eBPF/XDP & Hardware Watchdog hooks.
     pub fn with_hooks(
         kernel_hook: Box<dyn KernelPacketDropHook>,
@@ -284,6 +298,106 @@ impl KillSwitchEngine {
         if let Some(ref sock) = self.active_socket {
             let _ = configure_socket_hard_rst(sock);
         }
+        let t_after_l4 = HardwareTscClock::read_raw_ticks();
+        let l4_ns = clock.ticks_to_nanos(t_after_l4.wrapping_sub(t_after_l3));
+
+        // Layer 5: eBPF / XDP Kernel Network Packet Drop Hook
+        let _ = self.kernel_hook.drop_all_inbound_packets("eth0");
+        self.layer5_ebpf_dropped.store(true, Ordering::SeqCst);
+        let t_after_l5 = HardwareTscClock::read_raw_ticks();
+        let l5_ns = clock.ticks_to_nanos(t_after_l5.wrapping_sub(t_after_l4));
+
+        // Layer 6: Out-of-Band Hardware/Admin Watchdog Trip Hook
+        let _ = self.watchdog_hook.trip_hardware_watchdog("EMERGENCY_KILL_SWITCH");
+        self.layer6_watchdog_tripped.store(true, Ordering::SeqCst);
+        let t_after_l6 = HardwareTscClock::read_raw_ticks();
+        let l6_ns = clock.ticks_to_nanos(t_after_l6.wrapping_sub(t_after_l5));
+
+        let total_duration_ns = clock.ticks_to_nanos(t_after_l6.wrapping_sub(t_start));
+        self.activation_count.fetch_add(1, Ordering::Relaxed);
+
+        ZeroAllocKillSwitchResult {
+            triggered_at_ns: now_ns,
+            total_activation_duration_ns: total_duration_ns,
+            layers_executed: [
+                (KillSwitchLayer::Layer1InlineGate, l1_ns),
+                (KillSwitchLayer::Layer2MassCancel, l2_ns),
+                (KillSwitchLayer::Layer3SessionLogout, l3_ns),
+                (KillSwitchLayer::Layer4SocketHardRst, l4_ns),
+                (KillSwitchLayer::Layer5KernelEbpfDrop, l5_ns),
+                (KillSwitchLayer::Layer6WatchdogTrip, l6_ns),
+            ],
+            mass_cancels_generated: mass_cancels_count,
+            final_state_active: self.is_kill_switched.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Execute all 6 layers against real connected upstream venue TCP sockets:
+    /// transmits real FIX `35=q` + per-order `35=F` + `35=5` logout frames, applies `SO_LINGER=0`,
+    /// drops the sockets to emit hard TCP RSTs, and invokes Layer 5/6 hooks.
+    pub fn execute_emergency_shutdown_live(
+        &self,
+        active_working_orders: &[String],
+        sockets: &mut Vec<std::net::TcpStream>,
+        now_ns: u64,
+        rst_grace_ms: u64,
+    ) -> ZeroAllocKillSwitchResult {
+        use std::io::Write;
+        let clock = HardwareTscClock::global();
+        let t_start = HardwareTscClock::read_raw_ticks();
+
+        // Layer 1: Inline Gate Atomic Cutoff
+        let t_l1 = t_start;
+        self.is_kill_switched.store(true, Ordering::SeqCst);
+        let t_after_l1 = HardwareTscClock::read_raw_ticks();
+        let l1_ns = clock.ticks_to_nanos(t_after_l1.wrapping_sub(t_l1));
+
+        // Prepare sockets for deterministic wire flush
+        for sock in sockets.iter_mut() {
+            let _ = sock.set_nonblocking(false);
+            let _ = sock.set_nodelay(true);
+            let _ = sock.set_write_timeout(Some(std::time::Duration::from_millis(50)));
+        }
+
+        // Layer 2: Real Mass Cancel (`35=q`) + per-order Cancel (`35=F`) transmitted on wire
+        let mut mass_buf = [0u8; 160];
+        let mass_len = build_mass_cancel_frame_into("MASS-KILL-ALL", &mut mass_buf);
+        for sock in sockets.iter_mut() {
+            let _ = sock.write_all(&mass_buf[..mass_len]);
+        }
+
+        let mut cancel_buf = [0u8; 160];
+        let mut mass_cancels_count = 0usize;
+        for (idx, wire_id) in active_working_orders.iter().enumerate() {
+            let flen = build_single_cancel_frame_into(idx, wire_id, &mut cancel_buf);
+            for sock in sockets.iter_mut() {
+                let _ = sock.write_all(&cancel_buf[..flen]);
+            }
+            mass_cancels_count += 1;
+        }
+        let t_after_l2 = HardwareTscClock::read_raw_ticks();
+        let l2_ns = clock.ticks_to_nanos(t_after_l2.wrapping_sub(t_after_l1));
+
+        // Layer 3: Real Session Logout (`35=5`) transmitted & flushed on wire
+        let mut logout_buf = [0u8; 160];
+        let logout_len = build_logout_frame_into("EMERGENCY_KILL_SWITCH_ACTIVATED", &mut logout_buf);
+        for sock in sockets.iter_mut() {
+            let _ = sock.write_all(&logout_buf[..logout_len]);
+            let _ = sock.flush();
+        }
+        let t_after_l3 = HardwareTscClock::read_raw_ticks();
+        let l3_ns = clock.ticks_to_nanos(t_after_l3.wrapping_sub(t_after_l2));
+
+        // Optional tiny grace window for peer kernel RX drain before hard SO_LINGER=0 RST
+        if rst_grace_ms > 0 && !sockets.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(rst_grace_ms));
+        }
+
+        // Layer 4: Real Socket-Level Hard RST (`SO_LINGER=0`) + immediate drop!
+        for sock in sockets.iter() {
+            let _ = configure_socket_hard_rst(sock);
+        }
+        sockets.clear();
         let t_after_l4 = HardwareTscClock::read_raw_ticks();
         let l4_ns = clock.ticks_to_nanos(t_after_l4.wrapping_sub(t_after_l3));
 

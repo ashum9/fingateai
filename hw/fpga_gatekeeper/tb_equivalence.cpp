@@ -12,6 +12,11 @@
 #include <cstdio>
 #include "bar0_abi.h"
 
+#ifdef WITH_VERILATOR
+#include "Vfingate_edge_gatekeeper.h"
+#include "verilated.h"
+#endif
+
 namespace {
 
 constexpr uint8_t VERDICT_PASS     = 0;
@@ -102,7 +107,8 @@ struct GatekeeperRtlTwin {
             n_win_ops = (s3_valid && n_out_valid) ? 1U : 0U;
             n_s3_gcra_hit = false;
         } else {
-            n_s3_gcra_hit = (s2_gcra_max != 0 && win_ops_count >= s2_gcra_max);
+            const uint32_t projected_ops = win_ops_count + ((s3_valid && n_out_valid) ? 1U : 0U);
+            n_s3_gcra_hit = (s2_gcra_max != 0 && projected_ops >= s2_gcra_max);
         }
 
         // Stage 2 (reads s1_*)
@@ -161,7 +167,9 @@ struct GatekeeperRtlTwin {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    (void)argc;
+    (void)argv;
     static_assert(sizeof(FpgaBar0Registers) == 64, "BAR0 must be 64B");
 
     FpgaBar0Registers bar0{};
@@ -176,6 +184,45 @@ int main() {
     bar0.epoch_seq = 2;
 
     GatekeeperRtlTwin rtl;
+#ifdef WITH_VERILATOR
+    Verilated::commandArgs(argc, argv);
+    auto* dut = new Vfingate_edge_gatekeeper;
+    dut->rst_n = 0;
+    dut->clk = 0; dut->eval();
+    dut->clk = 1; dut->eval();
+    dut->clk = 0; dut->eval();
+    dut->rst_n = 1;
+    auto tick_both = [&](const FpgaBar0Registers& b, bool in_valid, uint64_t in_qty, uint64_t in_px) {
+        rtl.tick(b, in_valid, in_qty, in_px);
+
+        dut->bar0_global_kill_mask    = b.global_kill_mask;
+        dut->bar0_max_order_qty       = b.max_order_qty;
+        dut->bar0_max_order_notional  = b.max_order_notional;
+        dut->bar0_price_collar_min    = b.price_collar_min;
+        dut->bar0_price_collar_max    = b.price_collar_max;
+        dut->bar0_gcra_max_ops_window = b.gcra_max_ops_window;
+        dut->bar0_gcra_window_cycles  = b.gcra_window_cycles;
+        dut->axis_in_tvalid           = in_valid ? 1 : 0;
+        dut->axis_in_order_qty        = in_qty;
+        dut->axis_in_order_price      = in_px;
+
+        dut->clk = 0; dut->eval();
+        dut->clk = 1; dut->eval();
+
+        assert((dut->axis_out_tvalid != 0) == rtl.axis_out_tvalid);
+        assert(static_cast<uint8_t>(dut->axis_out_verdict) == rtl.axis_out_verdict);
+        assert(dut->bar0_telemetry_dropped_cnt == rtl.dropped_cnt);
+        if (rtl.axis_out_tvalid) {
+            assert(dut->axis_out_order_qty == rtl.axis_out_qty);
+            assert(dut->axis_out_order_price == rtl.axis_out_px);
+        }
+    };
+#else
+    auto tick_both = [&](const FpgaBar0Registers& b, bool in_valid, uint64_t in_qty, uint64_t in_px) {
+        rtl.tick(b, in_valid, in_qty, in_px);
+    };
+#endif
+
     SplitMix64 rng(0xF146A7E400ULL);
 
     uint64_t passed = 0, kill_drops = 0, qty_drops = 0, collar_drops = 0, notional_drops = 0, gcra_drops = 0;
@@ -194,10 +241,10 @@ int main() {
         const uint64_t px  = 45000 + (rng.next() % 30000);    // occasionally outside [50k, 70k]
 
         // Drive order for 1 cycle, flush 3 pipeline cycles (exact 4-cycle latency verification!)
-        rtl.tick(bar0, true, qty, px);
-        rtl.tick(bar0, false, 0, 0);
-        rtl.tick(bar0, false, 0, 0);
-        rtl.tick(bar0, false, 0, 0);
+        tick_both(bar0, true, qty, px);
+        tick_both(bar0, false, 0, 0);
+        tick_both(bar0, false, 0, 0);
+        tick_both(bar0, false, 0, 0);
 
         switch (rtl.axis_out_verdict) {
             case VERDICT_PASS:     assert(rtl.axis_out_tvalid); passed++; break;
@@ -210,14 +257,35 @@ int main() {
         }
     }
 
-    const uint64_t total_drops = kill_drops + qty_drops + collar_drops + notional_drops + gcra_drops;
-    assert(passed + total_drops == N_VECTORS);
+    // Explicit 128-bit notional overflow guard check (qty * px overflows u64, must NEVER wrap below max_notional!)
+    FpgaBar0Registers bar0_ovf = bar0;
+    bar0_ovf.global_kill_mask = 0;
+    bar0_ovf.max_order_qty = 0xFFFFFFFFFFFFFFFFULL;
+    bar0_ovf.max_order_notional = 100000000ULL;
+    bar0_ovf.price_collar_min = 0;
+    bar0_ovf.price_collar_max = 0;
+    bar0_ovf.gcra_max_ops_window = 0;
+    tick_both(bar0_ovf, true, (1ULL << 32), (1ULL << 32)); // 2^64 wraps to 0 in 64-bit, exact 2^64 in 128-bit!
+    tick_both(bar0_ovf, false, 0, 0);
+    tick_both(bar0_ovf, false, 0, 0);
+    tick_both(bar0_ovf, false, 0, 0);
+    assert(!rtl.axis_out_tvalid && rtl.axis_out_verdict == VERDICT_NOTIONAL);
+
+    const uint64_t total_drops = kill_drops + qty_drops + collar_drops + notional_drops + gcra_drops + 1;
+    assert(passed + (total_drops - 1) == N_VECTORS);
     assert(rtl.dropped_cnt == total_drops);
     assert(passed > 0 && kill_drops > 0 && qty_drops > 0 && collar_drops > 0 && notional_drops > 0 && gcra_drops > 0);
 
+#ifdef WITH_VERILATOR
+    delete dut;
     std::printf(
-        "[PASS] C++17 4-Cycle FPGA Equivalence (10,000 vectors @ 400MHz = 10.0ns): "
+        "[PASS] VERILATOR SystemVerilog RTL Bit-Exact 4-Cycle Equivalence (10,000 + 128b overflow vectors @ 400MHz = 10.0ns): "
         "pass=%llu kill=%llu qty=%llu collar=%llu notional=%llu gcra=%llu (BAR0=64B)\n",
+#else
+    std::printf(
+        "[PASS] C++17 4-Cycle FPGA Equivalence (10,000 + 128b overflow vectors @ 400MHz = 10.0ns): "
+        "pass=%llu kill=%llu qty=%llu collar=%llu notional=%llu gcra=%llu (BAR0=64B)\n",
+#endif
         static_cast<unsigned long long>(passed),
         static_cast<unsigned long long>(kill_drops),
         static_cast<unsigned long long>(qty_drops),

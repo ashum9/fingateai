@@ -124,9 +124,15 @@ impl WriteAheadLog {
 
         loop {
             if offset + HEADER_SIZE as u64 > file_len {
-                // Truncated header at EOF
+                // Clean O_DIRECT zero-padded sector tail vs actual truncated partial record at EOF
                 if offset < file_len {
-                    self.corrupted_records_truncated += 1;
+                    let rem = (file_len - offset) as usize;
+                    let mut tail = vec![0u8; rem];
+                    self.file.seek(SeekFrom::Start(offset))?;
+                    let _ = self.file.read_exact(&mut tail);
+                    if tail.iter().any(|&b| b != 0) {
+                        self.corrupted_records_truncated += 1;
+                    }
                 }
                 break;
             }
@@ -137,9 +143,25 @@ impl WriteAheadLog {
                 break;
             }
 
-            // Check magic
+            // Check magic (allow clean all-zero O_DIRECT sector tail padding without flagging corruption)
             if &header_buf[0..4] != &WAL_MAGIC {
-                self.corrupted_records_truncated += 1;
+                let mut is_clean_zero_pad = header_buf.iter().all(|&b| b == 0);
+                if is_clean_zero_pad && offset + HEADER_SIZE as u64 <= file_len {
+                    let rem = (file_len - (offset + HEADER_SIZE as u64)) as usize;
+                    if rem <= 4096 {
+                        let mut rest = vec![0u8; rem];
+                        if self.file.read_exact(&mut rest).is_ok() {
+                            is_clean_zero_pad = rest.iter().all(|&b| b == 0);
+                        } else {
+                            is_clean_zero_pad = false;
+                        }
+                    } else {
+                        is_clean_zero_pad = false;
+                    }
+                }
+                if !is_clean_zero_pad {
+                    self.corrupted_records_truncated += 1;
+                }
                 break;
             }
 
@@ -405,6 +427,13 @@ pub struct WalEnqueueSlot {
     pub payload: [u8; 192],
 }
 
+/// Error returned by non-blocking [`AsyncGroupCommitWal::try_enqueue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalBackpressureError {
+    RingFull,
+    WorkerStopped,
+}
+
 /// Phase C4 / Gap 4 (E4): Off-Thread Group-Commit WAL Writer (`< 60 ns` hot-path enqueue + 65,536-slot ring + 4KB sector-aligned batch flush).
 ///
 /// Decouples the trading hot thread from physical NVMe `fdatasync` latency:
@@ -414,6 +443,7 @@ pub struct WalEnqueueSlot {
 pub struct AsyncGroupCommitWal {
     tx: crate::ring::SpscProducer<WalEnqueueSlot, 65536>,
     running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     committed_count: std::sync::Arc<std::sync::atomic::AtomicU64>,
     batches_synced: std::sync::Arc<std::sync::atomic::AtomicU64>,
     worker: Option<std::thread::JoinHandle<Result<u64>>>,
@@ -424,10 +454,12 @@ impl AsyncGroupCommitWal {
         let mut batch_writer = io_uring_wal::DirectIoBatchWalWriter::open(path, 256 * 1024)?;
         let (tx, mut rx) = crate::ring::SpscRing::<WalEnqueueSlot, 65536>::split();
         let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let committed_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let batches_synced = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
 
         let run_flag = running.clone();
+        let failed_worker = worker_failed.clone();
         let committed_worker = committed_count.clone();
         let batches_worker = batches_synced.clone();
         let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -438,31 +470,12 @@ impl AsyncGroupCommitWal {
             .name("fingate-wal-io".to_string())
             .spawn(move || -> Result<u64> {
                 ready_worker.store(true, std::sync::atomic::Ordering::Release);
-                let mut total = 0u64;
-                loop {
-                    batch.clear();
-                    let n = rx.pop_batch(&mut batch, 512);
-                    if n > 0 {
-                        for slot in &batch {
-                            let len = (slot.payload_len as usize).min(slot.payload.len());
-                            batch_writer.stage_record(
-                                slot.seq_num,
-                                slot.timestamp_ns,
-                                slot.flags,
-                                &slot.payload[..len],
-                            )?;
-                            total += 1;
-                        }
-                        batch_writer.flush_batch(sync_batches_to_disk)?;
-                        committed_worker.store(total, std::sync::atomic::Ordering::Release);
-                        batches_worker.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    } else if !run_flag.load(std::sync::atomic::Ordering::Acquire) {
-                        loop {
-                            batch.clear();
-                            let rem = rx.pop_batch(&mut batch, 512);
-                            if rem == 0 {
-                                break;
-                            }
+                let res = (|| -> Result<u64> {
+                    let mut total = 0u64;
+                    loop {
+                        batch.clear();
+                        let n = rx.pop_batch(&mut batch, 512);
+                        if n > 0 {
                             for slot in &batch {
                                 let len = (slot.payload_len as usize).min(slot.payload.len());
                                 batch_writer.stage_record(
@@ -476,14 +489,39 @@ impl AsyncGroupCommitWal {
                             batch_writer.flush_batch(sync_batches_to_disk)?;
                             committed_worker.store(total, std::sync::atomic::Ordering::Release);
                             batches_worker.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        } else if !run_flag.load(std::sync::atomic::Ordering::Acquire) {
+                            loop {
+                                batch.clear();
+                                let rem = rx.pop_batch(&mut batch, 512);
+                                if rem == 0 {
+                                    break;
+                                }
+                                for slot in &batch {
+                                    let len = (slot.payload_len as usize).min(slot.payload.len());
+                                    batch_writer.stage_record(
+                                        slot.seq_num,
+                                        slot.timestamp_ns,
+                                        slot.flags,
+                                        &slot.payload[..len],
+                                    )?;
+                                    total += 1;
+                                }
+                                batch_writer.flush_batch(sync_batches_to_disk)?;
+                                committed_worker.store(total, std::sync::atomic::Ordering::Release);
+                                batches_worker.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            break;
+                        } else {
+                            std::thread::yield_now();
                         }
-                        break;
-                    } else {
-                        std::thread::yield_now();
                     }
+                    batch_writer.finish_and_truncate(sync_batches_to_disk)?;
+                    Ok(total)
+                })();
+                if res.is_err() {
+                    failed_worker.store(true, std::sync::atomic::Ordering::Release);
                 }
-                batch_writer.flush_batch(sync_batches_to_disk)?;
-                Ok(total)
+                res
             })?;
 
         while !ready.load(std::sync::atomic::Ordering::Acquire) {
@@ -493,25 +531,57 @@ impl AsyncGroupCommitWal {
         Ok(Self {
             tx,
             running,
+            worker_failed,
             committed_count,
             batches_synced,
             worker: Some(worker),
         })
     }
 
-    /// Wait-free hot-path record enqueue directly in-place (`< 60 ns`, 0 heap allocs, 0 syscalls).
+    /// Non-blocking wait-free hot-path enqueue returning `Err(WalBackpressureError)` instead of spinning forever (`0 B` alloc).
     #[inline(always)]
-    pub fn enqueue(&mut self, seq_num: u64, timestamp_ns: u64, flags: u16, payload: &[u8]) {
+    pub fn try_enqueue(
+        &mut self,
+        seq_num: u64,
+        timestamp_ns: u64,
+        flags: u16,
+        payload: &[u8],
+    ) -> std::result::Result<(), WalBackpressureError> {
+        if self.worker_failed.load(std::sync::atomic::Ordering::Acquire)
+            || !self.running.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(WalBackpressureError::WorkerStopped);
+        }
         let len = payload.len().min(192);
-        while !self.tx.try_push_in_place(|slot_ptr| unsafe {
+        if self.tx.try_push_in_place(|slot_ptr| unsafe {
             (*slot_ptr).seq_num = seq_num;
             (*slot_ptr).timestamp_ns = timestamp_ns;
             (*slot_ptr).flags = flags;
             (*slot_ptr).payload_len = len as u16;
             std::ptr::copy_nonoverlapping(payload.as_ptr(), (*slot_ptr).payload.as_mut_ptr(), len);
         }) {
-            std::hint::spin_loop();
+            Ok(())
+        } else {
+            Err(WalBackpressureError::RingFull)
         }
+    }
+
+    /// Wait-free hot-path record enqueue directly in-place (`< 60 ns`, 0 heap allocs, 0 syscalls).
+    /// Exits cleanly if the background WAL I/O worker has stopped/failed rather than hanging forever.
+    #[inline(always)]
+    pub fn enqueue(&mut self, seq_num: u64, timestamp_ns: u64, flags: u16, payload: &[u8]) {
+        loop {
+            match self.try_enqueue(seq_num, timestamp_ns, flags, payload) {
+                Ok(()) | Err(WalBackpressureError::WorkerStopped) => return,
+                Err(WalBackpressureError::RingFull) => std::hint::spin_loop(),
+            }
+        }
+    }
+
+    /// Test/fault-injection helper: marks worker stopped so callers can verify `WalBackpressure` handling.
+    pub fn simulate_worker_halt(&self) {
+        self.worker_failed
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub fn committed_records(&self) -> u64 {

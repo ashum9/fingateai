@@ -9,7 +9,8 @@
 //! - Submits real authenticated `POST /api/v3/order/test` when `BINANCE_TESTNET_API_KEY` &
 //!   `BINANCE_TESTNET_API_SECRET` are present in the environment.
 
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
@@ -90,6 +91,20 @@ pub fn build_signed_binance_order(
         hmac_sha256_hex,
         full_signed_body,
     }
+}
+
+/// Build a curl `-K -` stdin config payload so API keys & HMAC signatures never appear in OS argv/ps.
+pub fn build_curl_stdin_config(api_key: &str, signed_body: &str) -> String {
+    let sanitize = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace(['\r', '\n'], "")
+    };
+    format!(
+        "header = \"X-MBX-APIKEY: {}\"\ndata-raw = \"{}\"\n",
+        sanitize(api_key),
+        sanitize(signed_body)
+    )
 }
 
 /// Live Public Exchange Testnet Connector (`https://testnet.binance.vision`).
@@ -216,8 +231,8 @@ impl BinanceTestnetBridge {
             api_secret.as_bytes(),
         );
         let url = format!("{}/api/v3/order/test", self.base_url);
-        let header = format!("X-MBX-APIKEY: {}", api_key);
-        let out = Command::new("curl")
+        let stdin_cfg = build_curl_stdin_config(&api_key, &signed.full_signed_body);
+        let mut child = Command::new("curl")
             .args([
                 "-sS",
                 "--fail",
@@ -225,13 +240,18 @@ impl BinanceTestnetBridge {
                 "5",
                 "-X",
                 "POST",
-                "-H",
-                &header,
-                "-d",
-                &signed.full_signed_body,
+                "-K",
+                "-",
                 &url,
             ])
-            .output()?;
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(stdin_cfg.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
         if !out.status.success() {
             return Err(anyhow!(
                 "Binance Testnet /api/v3/order/test rejected: {}",

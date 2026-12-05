@@ -40,6 +40,8 @@ pub struct LiveVenueTwinServer {
     pub drop_copy_addr: SocketAddr,
     pub total_orders_executed: Arc<AtomicU64>,
     pub total_cancels_executed: Arc<AtomicU64>,
+    pub total_logouts_received: Arc<AtomicU64>,
+    pub active_oe_connections: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
 }
 
@@ -55,6 +57,8 @@ impl LiveVenueTwinServer {
         let running = Arc::new(AtomicBool::new(true));
         let total_orders_executed = Arc::new(AtomicU64::new(0));
         let total_cancels_executed = Arc::new(AtomicU64::new(0));
+        let total_logouts_received = Arc::new(AtomicU64::new(0));
+        let active_oe_connections = Arc::new(AtomicU64::new(0));
 
         // Spawn Drop-Copy TCP feed server
         let dc_tx_clone = dc_tx.clone();
@@ -88,6 +92,8 @@ impl LiveVenueTwinServer {
         let oe_running = running.clone();
         let orders_cnt = total_orders_executed.clone();
         let cancels_cnt = total_cancels_executed.clone();
+        let logouts_cnt = total_logouts_received.clone();
+        let active_cnt = active_oe_connections.clone();
         tokio::spawn(async move {
             let mut venue_seq = 1u64;
             let mut exec_counter = 1u64;
@@ -96,10 +102,12 @@ impl LiveVenueTwinServer {
                     break;
                 };
                 let _ = stream.set_nodelay(true);
+                active_cnt.fetch_add(1, Ordering::SeqCst);
                 let dc_pub = dc_tx.clone();
                 let v_id = venue_id.clone();
                 let o_cnt = orders_cnt.clone();
                 let c_cnt = cancels_cnt.clone();
+                let l_cnt = logouts_cnt.clone();
 
                 let mut defrag = FixTcpDefragmenter::new();
                 let mut buf = [0u8; 8192];
@@ -228,12 +236,14 @@ impl LiveVenueTwinServer {
                                 let _ = dc_pub.send(reply);
                             }
                             "5" => {
+                                l_cnt.fetch_add(1, Ordering::Relaxed);
                                 break;
                             }
                             _ => {}
                         }
                     }
                 }
+                active_cnt.fetch_sub(1, Ordering::SeqCst);
             }
         });
 
@@ -242,6 +252,8 @@ impl LiveVenueTwinServer {
             drop_copy_addr,
             total_orders_executed,
             total_cancels_executed,
+            total_logouts_received,
+            active_oe_connections,
             running,
         })
     }
@@ -311,6 +323,11 @@ impl VenueUplinkSession {
             ktls_status,
             logged_on: true,
         })
+    }
+
+    /// Consume the session and extract the raw connected Tokio TCP stream (e.g., for Layer 2-4 live kill switch).
+    pub fn into_tcp_stream(self) -> TcpStream {
+        self.stream
     }
 
     /// Transmit a live FIX 4.4 order (`35=D` / `35=G` / `35=F`), persist to WAL, and read real upstream `35=8`.

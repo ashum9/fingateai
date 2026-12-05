@@ -21,8 +21,8 @@ const ETH_P_IP: u16 = 0x0800;
 const IPPROTO_TCP: u8 = 6;
 
 /// Pinned map at `/sys/fs/bpf/fingate_kill_xdp`:
-/// - Index 0: Global kill switch bit (`0` = normal, `1` = hard XDP_DROP).
-/// - Index 1: Monitored trading destination port (network byte order, 0 = all TCP).
+/// - Index 0: Global kill switch bit (`0` = normal, `1` = hard XDP_DROP on RX).
+/// - Index 1: Monitored trading destination port (host byte order matching `u16::from_be_bytes`, `0` = all TCP).
 #[map(name = "FINGATE_KILL_STATE")]
 static FINGATE_KILL_STATE: Array<u32> = Array::with_max_entries(4, 0);
 

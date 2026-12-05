@@ -284,9 +284,16 @@ impl ThresholdQuorumGuard {
             return Err(QuorumAuthError::SecretVerificationFailed);
         }
 
-        // Atomically consume anti-replay nonce & disarm kill switch
+        // Atomically consume anti-replay nonce via CAS (prevents concurrent disarm races) & disarm kill switch
         let next_nonce = cur_nonce + 1;
-        self.disarm_nonce.store(next_nonce, Ordering::Release);
+        if self
+            .disarm_nonce
+            .compare_exchange(cur_nonce, next_nonce, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.rejected_disarm_attempts.fetch_add(1, Ordering::Relaxed);
+            return Err(QuorumAuthError::ReplayNonceMismatch);
+        }
         self.kill_switch_active.store(false, Ordering::SeqCst);
         Ok(next_nonce)
     }

@@ -24,6 +24,8 @@ pub const VSR_MSG_STALE_VIEW: u8 = 3;
 pub const VSR_MSG_START_VIEW: u8 = 4;
 pub const VSR_MSG_REPAIR_REQ: u8 = 5;
 pub const VSR_MSG_REPAIR_REPLY: u8 = 6;
+pub const VSR_MSG_COMMIT: u8 = 7;
+pub const VSR_MSG_DO_VIEW_CHANGE: u8 = 8;
 
 /// Fixed 96-byte binary UDP datagram for inter-node FinGate VSR replication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,9 +149,22 @@ impl VsrUdpNode {
                             if idx < self.log.len() {
                                 self.log[idx] = entry;
                             } else {
+                                if idx > self.log.len() {
+                                    self.log.resize(
+                                        idx,
+                                        VsrLogEntry {
+                                            op_number: 0,
+                                            view_number: 0,
+                                            payload_len: 0,
+                                            payload: [0u8; 64],
+                                            crc32: 0,
+                                        },
+                                    );
+                                }
                                 self.log.push(entry);
                             }
-                            self.commit_number = self.commit_number.max(entry.op_number);
+                            // VSR safety invariant: NEVER advance commit_number on Prepare!
+                            // Only advance upon receiving primary's post-quorum VSR_MSG_COMMIT.
                             let ack = VsrWireDatagram {
                                 msg_type: VSR_MSG_PREPARE_OK,
                                 sender_id: self.node_id,
@@ -163,14 +178,23 @@ impl VsrUdpNode {
                         }
                     }
                 }
+                VSR_MSG_COMMIT => {
+                    if msg.view_number >= self.view_number {
+                        self.view_number = msg.view_number;
+                        let max_committable = msg.op_number.min(self.log.len() as u64);
+                        self.commit_number = self.commit_number.max(max_committable);
+                    }
+                }
                 VSR_MSG_START_VIEW => {
-                    if msg.view_number > self.view_number {
+                    if msg.view_number >= self.view_number {
                         self.view_number = msg.view_number;
                         self.role = if ((msg.view_number - 1) % 3) as u8 == self.node_id {
                             VsrRole::Primary
                         } else {
                             VsrRole::Backup
                         };
+                        let max_committable = msg.op_number.min(self.log.len() as u64);
+                        self.commit_number = self.commit_number.max(max_committable);
                     }
                 }
                 VSR_MSG_REPAIR_REQ => {
@@ -199,8 +223,24 @@ impl VsrUdpNode {
                         crc32: msg.entry_crc,
                     };
                     let slot = (entry.op_number as usize).saturating_sub(1);
-                    if entry.verify_crc() && slot < self.log.len() {
-                        self.log[slot] = entry;
+                    if entry.verify_crc() {
+                        if slot < self.log.len() {
+                            self.log[slot] = entry;
+                        } else if slot == self.log.len() {
+                            self.log.push(entry);
+                        } else {
+                            self.log.resize(
+                                slot,
+                                VsrLogEntry {
+                                    op_number: 0,
+                                    view_number: 0,
+                                    payload_len: 0,
+                                    payload: [0u8; 64],
+                                    crc32: 0,
+                                },
+                            );
+                            self.log.push(entry);
+                        }
                     }
                 }
                 _ => {}
@@ -281,7 +321,8 @@ impl VsrNetCluster {
             .filter(|&peer| peer != pidx && self.nodes[peer].online)
             .count();
 
-        let mut acks = 1usize; // self vote
+        // Deduplicate PrepareOk replies strictly by unique sender_id bitmask (prevents duplicate UDP spoofing!)
+        let mut ack_mask: u8 = 1u8 << primary_id;
         let mut higher_view = 0u64;
         let mut buf = [0u8; 256];
         let deadline = Instant::now() + Duration::from_millis(25);
@@ -299,13 +340,15 @@ impl VsrNetCluster {
                     if reply.msg_type == VSR_MSG_PREPARE_OK
                         && reply.op_number == next_op
                         && reply.view_number == view
+                        && reply.sender_id < 3
                     {
-                        acks += 1;
+                        ack_mask |= 1u8 << reply.sender_id;
                     } else if reply.msg_type == VSR_MSG_STALE_VIEW && reply.view_number > view {
                         higher_view = higher_view.max(reply.view_number);
                     }
                 }
             }
+            let acks = ack_mask.count_ones() as usize;
             if higher_view > view || acks >= 1 + expected_online_peers || Instant::now() >= deadline {
                 break;
             }
@@ -322,6 +365,7 @@ impl VsrNetCluster {
             });
         }
 
+        let acks = ack_mask.count_ones() as usize;
         if acks < 2 {
             return Err(VsrError::NoQuorum { acks, required: 2 });
         }
@@ -334,10 +378,42 @@ impl VsrNetCluster {
         }
         self.nodes[pidx].commit_number = next_op;
         self.total_udp_commits += 1;
+
+        // Broadcast post-quorum VSR_MSG_COMMIT so backups safely advance commit_number ONLY after quorum!
+        let commit_msg = VsrWireDatagram {
+            msg_type: VSR_MSG_COMMIT,
+            sender_id: primary_id,
+            payload_len: 0,
+            view_number: view,
+            op_number: next_op,
+            payload: [0u8; 64],
+            entry_crc: 0,
+        };
+        for peer in 0..3 {
+            if peer != pidx && self.nodes[peer].online {
+                let _ = self.nodes[pidx].send_to(peer, &commit_msg);
+            }
+        }
+        let commit_deadline = Instant::now() + Duration::from_millis(15);
+        loop {
+            let mut all_synced = true;
+            for peer in 0..3 {
+                if peer != pidx && self.nodes[peer].online {
+                    self.nodes[peer].poll_udp_inbox();
+                    if self.nodes[peer].commit_number < next_op {
+                        all_synced = false;
+                    }
+                }
+            }
+            if all_synced || Instant::now() >= commit_deadline {
+                break;
+            }
+            std::thread::yield_now();
+        }
         Ok(next_op)
     }
 
-    /// Broadcast real UDP `StartView` among online quorum nodes to elect a new monotonic view.
+    /// Broadcast real UDP `DoViewChange` + log-suffix sync + `StartView` among online quorum nodes.
     pub fn elect_new_view_udp(&mut self, initiator_id: u8) -> Result<u64> {
         let mut online_cnt = 0usize;
         let mut max_view = 0u64;
@@ -354,27 +430,105 @@ impl VsrNetCluster {
         while !self.nodes[((new_view - 1) % 3) as usize].online {
             new_view += 1;
         }
+        let new_primary_idx = ((new_view - 1) % 3) as usize;
 
+        // 1. Online backups transmit real UDP DoViewChange datagrams carrying their log frontier
+        for peer in 0..3 {
+            if peer != new_primary_idx && self.nodes[peer].online {
+                let dvc = VsrWireDatagram {
+                    msg_type: VSR_MSG_DO_VIEW_CHANGE,
+                    sender_id: peer as u8,
+                    payload_len: 8,
+                    view_number: new_view,
+                    op_number: self.nodes[peer].log.len() as u64,
+                    payload: {
+                        let mut p = [0u8; 64];
+                        p[0..8].copy_from_slice(&self.nodes[peer].commit_number.to_le_bytes());
+                        p
+                    },
+                    entry_crc: 0,
+                };
+                self.nodes[peer].send_to(new_primary_idx, &dvc)?;
+            }
+        }
+
+        // 2. New primary receives DoViewChange over UDP and computes highest log & commit frontier
+        let mut max_log_len = self.nodes[new_primary_idx].log.len() as u64;
+        let mut max_commit = self.nodes[new_primary_idx].commit_number;
+        let mut buf = [0u8; 256];
+        let dvc_deadline = Instant::now() + Duration::from_millis(15);
+        let mut dvc_mask: u8 = 1u8 << (new_primary_idx as u8);
+        let expected_online = (0..3).filter(|&i| self.nodes[i].online).count();
+        loop {
+            while let Ok((n, _)) = self.nodes[new_primary_idx].socket.recv_from(&mut buf) {
+                if let Some(msg) = VsrWireDatagram::decode(&buf[..n]) {
+                    self.nodes[new_primary_idx].datagrams_recv += 1;
+                    if msg.msg_type == VSR_MSG_DO_VIEW_CHANGE && msg.sender_id < 3 {
+                        dvc_mask |= 1u8 << msg.sender_id;
+                        max_log_len = max_log_len.max(msg.op_number);
+                        let peer_commit = u64::from_le_bytes(msg.payload[0..8].try_into().unwrap());
+                        max_commit = max_commit.max(peer_commit);
+                    }
+                }
+            }
+            if (dvc_mask.count_ones() as usize) >= expected_online || Instant::now() >= dvc_deadline
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        // 3. If new primary is missing any suffix ops reported by peers, repair them over real UDP!
+        let cur_len = self.nodes[new_primary_idx].log.len() as u64;
+        for missing_op in (cur_len + 1)..=max_log_len {
+            let _ = self.repair_op_over_udp(new_primary_idx as u8, missing_op)?;
+        }
+        self.nodes[new_primary_idx].view_number = new_view;
+        self.nodes[new_primary_idx].role = VsrRole::Primary;
+        self.nodes[new_primary_idx].commit_number = self.nodes[new_primary_idx]
+            .commit_number
+            .max(max_commit.min(self.nodes[new_primary_idx].log.len() as u64));
+
+        // 4. Broadcast StartView carrying synced commit_number from new primary
+        let synced_commit = self.nodes[new_primary_idx].commit_number;
         let sv = VsrWireDatagram {
             msg_type: VSR_MSG_START_VIEW,
-            sender_id: initiator_id,
+            sender_id: if self.nodes[initiator_id as usize].online {
+                new_primary_idx as u8
+            } else {
+                new_primary_idx as u8
+            },
             payload_len: 0,
             view_number: new_view,
-            op_number: 0,
+            op_number: synced_commit,
             payload: [0u8; 64],
             entry_crc: 0,
         };
-        let init = initiator_id as usize;
         for peer in 0..3 {
-            if peer != init && self.nodes[peer].online {
-                self.nodes[init].send_to(peer, &sv)?;
+            if peer != new_primary_idx && self.nodes[peer].online {
+                self.nodes[new_primary_idx].send_to(peer, &sv)?;
             }
+        }
+        let sv_deadline = Instant::now() + Duration::from_millis(15);
+        loop {
+            let mut all_in_view = true;
+            for i in 0..3 {
+                if i != new_primary_idx && self.nodes[i].online {
+                    self.nodes[i].poll_udp_inbox();
+                    if self.nodes[i].view_number < new_view {
+                        all_in_view = false;
+                    }
+                }
+            }
+            if all_in_view || Instant::now() >= sv_deadline {
+                break;
+            }
+            std::thread::yield_now();
         }
         for i in 0..3 {
             if self.nodes[i].online {
-                self.nodes[i].poll_udp_inbox();
                 self.nodes[i].view_number = new_view;
-                self.nodes[i].role = if ((new_view - 1) % 3) as u8 == i as u8 {
+                self.nodes[i].role = if i == new_primary_idx {
                     VsrRole::Primary
                 } else {
                     VsrRole::Backup

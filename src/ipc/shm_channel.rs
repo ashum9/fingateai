@@ -558,7 +558,9 @@ pub struct ShmStampedLayout {
     pub gateway_pid: AtomicU32,       // 24..28
     pub gateway_kill_flag: AtomicU32, // 28..32
     pub pod_heartbeat_tsc: AtomicU64, // 32..40
-    pub _pad_hdr: [u8; 88],           // 40..128
+    pub req_tail_watermark: AtomicU64, // 40..48
+    pub resp_tail_watermark: AtomicU64, // 48..56
+    pub _pad_hdr: [u8; 72],           // 56..128
 
     // Cache line 1 (128..256): Consumer-updated request credit watermark (128B isolated!)
     pub req_head: AtomicU64,
@@ -693,6 +695,175 @@ impl FastStampedShmChannel {
             cached_resp_head: 0,
         }
     }
+
+    /// Scan all 256 request slots to recover the exact last published request sequence (crash-proof).
+    pub fn scan_req_frontier(&self) -> u64 {
+        let layout = self.layout();
+        let mut max_seq = layout.req_tail_watermark.load(Ordering::Acquire);
+        for slot in &layout.req_slots {
+            let s = slot.seq_stamp.load(Ordering::Acquire);
+            if s > max_seq {
+                max_seq = s;
+            }
+        }
+        max_seq
+    }
+
+    /// Scan all 256 response slots to recover the exact last published verdict sequence (crash-proof).
+    pub fn scan_resp_frontier(&self) -> u64 {
+        let layout = self.layout();
+        let mut max_seq = layout.resp_tail_watermark.load(Ordering::Acquire);
+        for slot in &layout.resp_slots {
+            let s = slot.seq_stamp.load(Ordering::Acquire);
+            if s > max_seq {
+                max_seq = s;
+            }
+        }
+        max_seq
+    }
+
+    /// Create a pod endpoint that resumes cleanly from an already-active `FGSHM002` channel
+    /// after process restart or crash without desynchronizing `seq_stamp`.
+    pub fn pod_endpoint_resuming(&self) -> StampedPodEndpoint<'_> {
+        let layout = self.layout();
+        let req_seq = self.scan_req_frontier();
+        let resp_seq = self.scan_resp_frontier();
+        let cached_req_head = layout.req_head.load(Ordering::Acquire).max(resp_seq);
+        layout.pod_pid.store(std::process::id(), Ordering::Release);
+        layout.resp_head.store(resp_seq, Ordering::Release);
+        StampedPodEndpoint {
+            chan: self,
+            req_seq,
+            cached_req_head,
+            resp_seq,
+        }
+    }
+
+    /// Create a gateway endpoint that resumes cleanly from an already-active `FGSHM002` channel
+    /// after process restart, continuing from the next unprocessed request sequence.
+    pub fn gateway_endpoint_resuming(&self) -> StampedGatewayEndpoint<'_> {
+        let layout = self.layout();
+        let resp_seq = self.scan_resp_frontier();
+        let req_seq = layout.req_head.load(Ordering::Acquire).max(resp_seq);
+        let cached_resp_head = layout.resp_head.load(Ordering::Acquire);
+        layout.gateway_pid.store(std::process::id(), Ordering::Release);
+        StampedGatewayEndpoint {
+            chan: self,
+            req_seq,
+            resp_seq,
+            cached_resp_head,
+        }
+    }
+
+    /// Non-borrowing cursor-based publish for owned `Arc<FastStampedShmChannel>` / C-ABI handles.
+    #[inline(always)]
+    pub fn try_publish_order_cursor(
+        &self,
+        req_seq: &mut u64,
+        cached_req_head: &mut u64,
+        order: NormalizedOrderEvent,
+    ) -> bool {
+        let seq = *req_seq;
+        if seq.wrapping_sub(*cached_req_head) >= (SHM_RING_CAP as u64) - 1 {
+            *cached_req_head = self.layout().req_head.load(Ordering::Acquire);
+            if seq.wrapping_sub(*cached_req_head) >= (SHM_RING_CAP as u64) - 1 {
+                return false;
+            }
+        }
+        let next = seq.wrapping_add(1);
+        unsafe {
+            let base = self.ptr.as_ptr();
+            let slot = &mut *(*base)
+                .req_slots
+                .as_mut_ptr()
+                .add((seq as usize) & SHM_RING_MASK);
+            slot.payload = order;
+            slot.seq_stamp.store(next, Ordering::Release);
+            if (next & 31) == 0 {
+                (*base).req_tail_watermark.store(next, Ordering::Release);
+            }
+        }
+        *req_seq = next;
+        true
+    }
+
+    /// Non-borrowing cursor-based verdict poll for owned `Arc<FastStampedShmChannel>` / C-ABI handles.
+    #[inline(always)]
+    pub fn try_poll_verdict_cursor(&self, resp_seq: &mut u64) -> Option<ShmOrderVerdict> {
+        let seq = *resp_seq;
+        let expected = seq.wrapping_add(1);
+        unsafe {
+            let base = self.ptr.as_ptr();
+            let slot = &*(*base)
+                .resp_slots
+                .as_ptr()
+                .add((seq as usize) & SHM_RING_MASK);
+            if slot.seq_stamp.load(Ordering::Acquire) != expected {
+                return None;
+            }
+            let v = slot.payload;
+            *resp_seq = expected;
+            if (expected & 31) == 0 {
+                (*base).resp_head.store(expected, Ordering::Release);
+            }
+            Some(v)
+        }
+    }
+
+    /// Non-borrowing cursor-based gateway request poll for owned `Arc<FastStampedShmChannel>`.
+    #[inline(always)]
+    pub fn try_poll_order_cursor(&self, req_seq: &mut u64) -> Option<NormalizedOrderEvent> {
+        let seq = *req_seq;
+        let expected = seq.wrapping_add(1);
+        unsafe {
+            let base = self.ptr.as_ptr();
+            let slot = &*(*base)
+                .req_slots
+                .as_ptr()
+                .add((seq as usize) & SHM_RING_MASK);
+            if slot.seq_stamp.load(Ordering::Acquire) != expected {
+                return None;
+            }
+            let ord = slot.payload;
+            *req_seq = expected;
+            if (expected & 31) == 0 {
+                (*base).req_head.store(expected, Ordering::Release);
+            }
+            Some(ord)
+        }
+    }
+
+    /// Non-borrowing cursor-based gateway verdict publish for owned `Arc<FastStampedShmChannel>`.
+    #[inline(always)]
+    pub fn try_publish_verdict_cursor(
+        &self,
+        resp_seq: &mut u64,
+        cached_resp_head: &mut u64,
+        verdict: ShmOrderVerdict,
+    ) -> bool {
+        let seq = *resp_seq;
+        if seq.wrapping_sub(*cached_resp_head) >= (SHM_RING_CAP as u64) - 1 {
+            *cached_resp_head = self.layout().resp_head.load(Ordering::Acquire);
+            if seq.wrapping_sub(*cached_resp_head) >= (SHM_RING_CAP as u64) - 1 {
+                return false;
+            }
+        }
+        let next = seq.wrapping_add(1);
+        unsafe {
+            let base = self.ptr.as_ptr();
+            let slot = &mut *(*base)
+                .resp_slots
+                .as_mut_ptr()
+                .add((seq as usize) & SHM_RING_MASK);
+            slot.payload = verdict;
+            slot.seq_stamp.store(next, Ordering::Release);
+            if (next & 31) == 0 {
+                (*base).resp_tail_watermark.store(next, Ordering::Release);
+            }
+        }
+        *resp_seq = next;
+        true
+    }
 }
 
 impl Drop for FastStampedShmChannel {
@@ -789,6 +960,14 @@ impl<'a> StampedPodEndpoint<'a> {
     }
 }
 
+impl<'a> Drop for StampedPodEndpoint<'a> {
+    fn drop(&mut self) {
+        let layout = self.chan.layout();
+        layout.req_tail_watermark.store(self.req_seq, Ordering::Release);
+        layout.resp_head.store(self.resp_seq, Ordering::Release);
+    }
+}
+
 /// Gateway core endpoint for 128B single-MESI sequence-stamped SHM (`0` false sharing, `0` allocs).
 pub struct StampedGatewayEndpoint<'a> {
     chan: &'a FastStampedShmChannel,
@@ -840,5 +1019,13 @@ impl<'a> StampedGatewayEndpoint<'a> {
         }
         self.resp_seq = next;
         true
+    }
+}
+
+impl<'a> Drop for StampedGatewayEndpoint<'a> {
+    fn drop(&mut self) {
+        let layout = self.chan.layout();
+        layout.req_head.store(self.req_seq, Ordering::Release);
+        layout.resp_tail_watermark.store(self.resp_seq, Ordering::Release);
     }
 }

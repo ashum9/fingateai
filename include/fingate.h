@@ -155,7 +155,9 @@ typedef struct fingate_stamped_shm_layout {
     uint32_t gateway_pid;
     uint32_t gateway_kill_flag;
     uint64_t pod_heartbeat_tsc;
-    uint8_t  _pad_hdr[88];
+    uint64_t req_tail_watermark;
+    uint64_t resp_tail_watermark;
+    uint8_t  _pad_hdr[72];
     FINGATE_ALIGN128 uint64_t req_head;
     uint8_t  _pad_req_head[120];
     FINGATE_ALIGN128 uint64_t resp_head;
@@ -182,6 +184,8 @@ void fingate_shm_pulse_heartbeat(FinGateShmHandle *handle, uint64_t tsc_ns);
 void fingate_shm_close(FinGateShmHandle *handle);
 FinGateStampedShmHandle *fingate_stamped_shm_create(const char *path, uint16_t pod_slot);
 FinGateStampedShmHandle *fingate_stamped_shm_open(const char *path);
+int fingate_stamped_shm_submit_order(FinGateStampedShmHandle *handle, const fingate_order_event_t *order);
+int fingate_stamped_shm_poll_verdict(FinGateStampedShmHandle *handle, fingate_order_verdict_t *out_verdict);
 void fingate_stamped_shm_close(FinGateStampedShmHandle *handle);
 
 #ifdef __cplusplus

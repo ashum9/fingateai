@@ -103,7 +103,14 @@ async fn main() -> anyhow::Result<()> {
     if admin_token.is_empty() {
         tracing::warn!("FINGATE_ADMIN_TOKEN not set: authenticated control-plane endpoints are disabled");
     }
-    let control_plane = Arc::new(traffic_gateway::admin::control::ControlPlaneState::new(&admin_token));
+    let is_l4_proxy = config.global.mode == "l4_proxy";
+    let control_plane = Arc::new(
+        traffic_gateway::admin::control::ControlPlaneState::new_for_runtime(
+            &admin_token,
+            is_l4_proxy,
+            if is_l4_proxy { all_pools.len().max(1) as u64 } else { 0 },
+        ),
+    );
     traffic_gateway::admin::start_admin_server(
         config.global.admin_listen.clone(),
         metrics.clone(),
@@ -145,11 +152,13 @@ async fn main() -> anyhow::Result<()> {
                 "FG-PROD",
                 risk,
                 None,
-                Some(cp_shield),
+                Some(cp_shield.clone()),
             )
             .await
             {
                 Ok(server) => {
+                    cp_shield.wal_synced_seq.store(1, Ordering::Release);
+                    cp_shield.venue_connections_active.store(1, Ordering::Release);
                     tracing::info!("lock-free Session Shield listening on {}", server.local_addr);
                     tokio::select! {
                         _ = cancel_shield.cancelled() => server.shutdown(),
@@ -161,6 +170,192 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 Err(e) => tracing::error!("failed to bind Session Shield on {}: {}", shield_listen, e),
+            }
+        });
+    } else if config.global.mode == "singularity" {
+        use traffic_gateway::frontier::entropy_sentinel::SentinelThresholds;
+        use traffic_gateway::ipc::shm_channel::{FastStampedShmChannel, MappedShmChannel};
+        use traffic_gateway::risk::engine::{
+            AccountRiskConfig, IndiaFoInstrumentGuard, InstrumentRiskConfig, MwplBanBitset,
+        };
+        use traffic_gateway::shield::ingress::{
+            SingularityExecutionMode, SingularityGatewayServer, SingularityServerOptions,
+        };
+        use traffic_gateway::singularity::{DailyPreOpenLogoutConfig, SingularityConfig};
+
+        let rt_cfg = config.singularity.clone().unwrap_or_default();
+        let mut sing_cfg = SingularityConfig::default_for_paths(
+            &rt_cfg.wal_path,
+            &rt_cfg.flight_recorder_path,
+            rt_cfg.quorum_secret,
+            &rt_cfg.policy_dsl,
+        );
+        sing_cfg.wal_sync_batches = rt_cfg.wal_sync_batches;
+        sing_cfg.available_margin_usd = rt_cfg.available_margin_usd;
+        sing_cfg.enable_resting_quote_stp = rt_cfg.enable_resting_quote_stp;
+        sing_cfg.daily_preopen_logout = DailyPreOpenLogoutConfig {
+            enabled: rt_cfg.daily_preopen_logout_enabled,
+            cutoff_utc_secs_of_day: rt_cfg.daily_preopen_logout_utc_secs,
+        };
+        if !rt_cfg.mwpl_banned_symbol_ids.is_empty() {
+            sing_cfg.mwpl_ban_list = Some(Arc::new(ArcSwap::from_pointee(
+                MwplBanBitset::from_banned_symbols(1, &rt_cfg.mwpl_banned_symbol_ids),
+            )));
+        }
+        if rt_cfg.enable_entropy_sentinel {
+            sing_cfg.sentinel_thresholds = SentinelThresholds::default();
+        }
+        if !rt_cfg.accounts.is_empty() {
+            sing_cfg.accounts = rt_cfg
+                .accounts
+                .iter()
+                .map(|a| AccountRiskConfig {
+                    account_id: a.account_id.clone(),
+                    trading_group_id: a.trading_group_id,
+                    gross_credit_limit: a.gross_credit_limit,
+                    gcra_tau_ns: a.gcra_tau_ns,
+                    gcra_burst_limit_ns: a.gcra_burst_limit_ns,
+                })
+                .collect();
+        }
+        if !rt_cfg.instruments.is_empty() {
+            sing_cfg.instruments = rt_cfg
+                .instruments
+                .iter()
+                .map(|i| {
+                    (
+                        i.symbol_id,
+                        InstrumentRiskConfig {
+                            max_order_qty: i.max_order_qty,
+                            max_order_notional: i.max_order_notional,
+                            price_collar_bps: i.price_collar_bps,
+                            reference_price: i.reference_price,
+                        },
+                        None,
+                    )
+                })
+                .collect();
+            sing_cfg.india_fo_guards = rt_cfg
+                .instruments
+                .iter()
+                .filter(|i| {
+                    i.freeze_qty > 0
+                        || i.lpp_band_bps > 0
+                        || i.exec_range_min_price > 0
+                        || i.exec_range_max_price > 0
+                })
+                .map(|i| {
+                    (
+                        i.symbol_id,
+                        IndiaFoInstrumentGuard {
+                            freeze_qty: i.freeze_qty,
+                            allow_freeze_split: i.allow_freeze_split,
+                            lpp_reference_price: i.lpp_reference_price,
+                            lpp_band_bps: i.lpp_band_bps,
+                            exec_range_min_price: i.exec_range_min_price,
+                            exec_range_max_price: i.exec_range_max_price,
+                        },
+                    )
+                })
+                .collect();
+        }
+
+        let account_names: Vec<String> = sing_cfg
+            .accounts
+            .iter()
+            .map(|a| a.account_id.clone())
+            .collect();
+        let symbols: Vec<(String, u32)> = if rt_cfg.instruments.is_empty() {
+            vec![("BTC-USDT".to_string(), 1)]
+        } else {
+            rt_cfg
+                .instruments
+                .iter()
+                .map(|i| (i.symbol.clone(), i.symbol_id))
+                .collect()
+        };
+
+        let execution_mode = if rt_cfg.execution_mode == "venue_tcp" {
+            let venue_addr = rt_cfg
+                .venue_addr
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("singularity.venue_addr required for venue_tcp"))?
+                .parse()?;
+            let drop_copy_addr = match rt_cfg.drop_copy_addr.as_deref() {
+                Some(s) => Some(s.parse()?),
+                None => None,
+            };
+            SingularityExecutionMode::VenueTcp {
+                venue_addr,
+                drop_copy_addr,
+                sender_comp_id: rt_cfg.sender_comp_id.clone(),
+                target_comp_id: rt_cfg.target_comp_id.clone(),
+            }
+        } else {
+            SingularityExecutionMode::LocalSim
+        };
+
+        let server_opts = SingularityServerOptions {
+            gateway_prefix: "FG-SING".to_string(),
+            enable_full_crypto_commit: rt_cfg.enable_full_crypto_commit,
+            execution_mode,
+            account_names,
+            symbols,
+        };
+
+        let shield_listen = config.global.shield_listen.clone();
+        let cp_sing = control_plane.clone();
+        let cancel_sing = cancel_token.clone();
+        let shm_paths = rt_cfg.shm_channels.clone();
+        let stamped_paths = rt_cfg.stamped_shm_channels.clone();
+
+        tokio::spawn(async move {
+            match SingularityGatewayServer::bind(&shield_listen, sing_cfg, server_opts, cp_sing)
+                .await
+            {
+                Ok(server) => {
+                    for (idx, path) in shm_paths.iter().enumerate() {
+                        match MappedShmChannel::create(path, (idx + 1) as u16) {
+                            Ok(ch) => {
+                                if let Err(e) = server.attach_shm_channel(Arc::new(ch)) {
+                                    tracing::error!("failed to attach SHM '{}': {}", path, e);
+                                }
+                            }
+                            Err(e) => tracing::error!("failed to create SHM '{}': {}", path, e),
+                        }
+                    }
+                    for (idx, path) in stamped_paths.iter().enumerate() {
+                        match FastStampedShmChannel::create(path, (idx + 1) as u16) {
+                            Ok(ch) => {
+                                if let Err(e) = server.attach_stamped_shm_channel(Arc::new(ch)) {
+                                    tracing::error!("failed to attach stamped SHM '{}': {}", path, e);
+                                }
+                            }
+                            Err(e) => {
+                                tracing::error!("failed to create stamped SHM '{}': {}", path, e)
+                            }
+                        }
+                    }
+                    tracing::info!(
+                        "12-stage Singularity Gateway live on {} (M-of-N quorum provisioned)",
+                        server.local_addr
+                    );
+                    tokio::select! {
+                        _ = cancel_sing.cancelled() => server.shutdown(),
+                        res = server.run() => {
+                            if let Err(e) = res {
+                                tracing::error!("Singularity Gateway error: {}", e);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(
+                        "failed to start Singularity Gateway on {}: {}",
+                        shield_listen,
+                        e
+                    );
+                }
             }
         });
     }

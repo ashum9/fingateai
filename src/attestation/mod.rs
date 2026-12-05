@@ -528,6 +528,12 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     h.finalize()
 }
 
+/// Alias for [`sha256`] computing a 32-byte hardware-accelerated RFC-6234 SHA-256 digest (`0` heap allocs).
+#[inline(always)]
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    sha256(data)
+}
+
 /// Pure-Rust zero-allocation RFC-2104 HMAC-SHA256 (streaming, hardware-accelerated, 0 heap allocs for any message size).
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut key_block = [0u8; 64];

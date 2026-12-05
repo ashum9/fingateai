@@ -102,7 +102,7 @@ impl HugePageArena {
                     prot: i32,
                     flags: i32,
                     fd: i32,
-                    offset: isize,
+                    offset: i64,
                 ) -> *mut std::ffi::c_void;
             }
             let hp_len = aligned_len.next_multiple_of(TWO_MB);
@@ -129,13 +129,14 @@ impl HugePageArena {
             }
         }
 
-        // Standard 64-byte cache-aligned zeroed fallback
-        let layout = Layout::from_size_align(aligned_len, 64).map_err(|e| e.to_string())?;
+        // Standard 4096-byte page-aligned zeroed fallback (required by Linux AF_XDP XDP_UMEM_REG & O_DIRECT!)
+        let page_aligned_len = aligned_len.next_multiple_of(4096);
+        let layout = Layout::from_size_align(page_aligned_len, 4096).map_err(|e| e.to_string())?;
         let raw = unsafe { alloc_zeroed(layout) };
         let ptr = NonNull::new(raw).ok_or_else(|| "out of memory allocating HugePageArena".to_string())?;
         Ok(Self {
             ptr,
-            len: aligned_len,
+            len: page_aligned_len,
             is_hugepage: false,
             layout,
         })
